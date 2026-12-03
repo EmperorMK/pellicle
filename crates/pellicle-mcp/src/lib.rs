@@ -1,0 +1,647 @@
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use pellicle_core::{
+    apply_swaps_to_bytes, find_placeholders_in_bytes, now_unix_secs, scrub_secrets_in_bytes,
+    AuditEvent, AuditEventKind, AuthorizedSwap, DenialReason, ExfilMode, LeaseFailureMode,
+    ResolveRequest, TargetContext, VaultBackend,
+};
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
+use http::{Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::BufReader;
+use std::process::Stdio;
+use std::sync::Arc;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader as TokioBufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::Command;
+use tokio::sync::Mutex;
+use tokio_rustls::TlsConnector;
+use tracing::{error, info, warn};
+use url::Url;
+
+#[derive(Clone)]
+pub struct McpInterceptorConfig {
+    pub server_id: String,
+    pub lease_token: Option<String>,
+    pub exfil_mode: ExfilMode,
+    pub lease_failure_mode: LeaseFailureMode,
+}
+
+pub enum InterceptOutcome {
+    Forward {
+        payload: Value,
+        swaps: Vec<AuthorizedSwap>,
+    },
+    Reject {
+        error_response: Value,
+    },
+}
+
+fn collect_placeholders_from_json(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::String(s) => {
+            for p in find_placeholders_in_bytes(s.as_bytes()) {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_placeholders_from_json(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map {
+                collect_placeholders_from_json(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn swap_json_strings(val: &mut Value, swaps: &[AuthorizedSwap]) {
+    if swaps.is_empty() {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            let (replaced, count) = apply_swaps_to_bytes(s.as_bytes(), swaps);
+            if count > 0 {
+                *s = String::from_utf8_lossy(&replaced).into_owned();
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                swap_json_strings(item, swaps);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                swap_json_strings(v, swaps);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scrub_json_strings(val: &mut Value, swaps: &[AuthorizedSwap]) -> usize {
+    if swaps.is_empty() {
+        return 0;
+    }
+    let mut hits = 0;
+    match val {
+        Value::String(s) => {
+            let (scrubbed, count) = scrub_secrets_in_bytes(s.as_bytes(), swaps);
+            if count > 0 {
+                *s = String::from_utf8_lossy(&scrubbed).into_owned();
+                hits += count;
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                hits += scrub_json_strings(item, swaps);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                hits += scrub_json_strings(v, swaps);
+            }
+        }
+        _ => {}
+    }
+    hits
+}
+
+pub async fn intercept_mcp_request(
+    vault: &dyn VaultBackend,
+    cfg: &McpInterceptorConfig,
+    mut msg: Value,
+) -> Result<InterceptOutcome> {
+    let method = msg
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if method.is_empty() {
+        return Ok(InterceptOutcome::Forward {
+            payload: msg,
+            swaps: Vec::new(),
+        });
+    }
+
+    let tool_name = if method == "tools/call" {
+        msg.get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(|n| n.as_str())
+            .map(|s| s.to_string())
+    } else {
+        None
+    };
+
+    let mut placeholders = Vec::new();
+    if let Some(params) = msg.get("params") {
+        collect_placeholders_from_json(params, &mut placeholders);
+    }
+
+    if placeholders.is_empty() {
+        return Ok(InterceptOutcome::Forward {
+            payload: msg,
+            swaps: Vec::new(),
+        });
+    }
+
+    let decision = vault
+        .resolve_and_authorize(ResolveRequest {
+            placeholders,
+            target: TargetContext::Mcp {
+                server_id: cfg.server_id.clone(),
+                tool_name: tool_name.clone(),
+                method: method.clone(),
+            },
+            lease_token: cfg.lease_token.clone(),
+        })
+        .await?;
+
+    let rpc_id = msg.get("id").cloned().unwrap_or(Value::Null);
+    for denied in &decision.denied {
+        match &denied.reason {
+            DenialReason::McpPinMismatch | DenialReason::HostPinMismatch => {
+                if cfg.exfil_mode == ExfilMode::Block {
+                    return Ok(InterceptOutcome::Reject {
+                        error_response: json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "error": {
+                                "code": -32003,
+                                "message": format!(
+                                    "Pellicle: MCP server '{}' tool '{}' is not pinned for secret '{}'",
+                                    cfg.server_id,
+                                    tool_name.as_deref().unwrap_or("*"),
+                                    denied.secret_id
+                                )
+                            }
+                        }),
+                    });
+                }
+            }
+            DenialReason::Lease(reason) => {
+                if cfg.lease_failure_mode == LeaseFailureMode::FailClosed {
+                    return Ok(InterceptOutcome::Reject {
+                        error_response: json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "error": {
+                                "code": -32004,
+                                "message": format!(
+                                    "Pellicle: capability lease denied for '{}': {:?}",
+                                    denied.secret_id, reason
+                                )
+                            }
+                        }),
+                    });
+                }
+            }
+        }
+    }
+
+    if !decision.swaps.is_empty() {
+        if let Some(params) = msg.get_mut("params") {
+            swap_json_strings(params, &decision.swaps);
+        }
+    }
+
+    Ok(InterceptOutcome::Forward {
+        payload: msg,
+        swaps: decision.swaps,
+    })
+}
+
+pub async fn scrub_mcp_response(
+    vault: &dyn VaultBackend,
+    server_id: &str,
+    mut msg: Value,
+    swaps: &[AuthorizedSwap],
+) -> Value {
+    if swaps.is_empty() {
+        return msg;
+    }
+    let hits = scrub_json_strings(&mut msg, swaps);
+    if hits > 0 {
+        let _ = vault
+            .record_audit(AuditEvent {
+                timestamp: now_unix_secs(),
+                kind: AuditEventKind::ResponseScrubbed,
+                secret_id: swaps.first().map(|s| s.secret_id.clone()),
+                lease_id: None,
+                agent_id: None,
+                destination: format!("mcp://{server_id}"),
+                detail: format!("scrubbed {hits} real secret occurrence(s) from MCP response"),
+            })
+            .await;
+    }
+    msg
+}
+
+/// Bridges an MCP client stream (agent_in/agent_out) with an MCP server stream (srv_in/srv_out)
+/// over newline-delimited JSON-RPC 2.0, swapping credentials only for pinned server/tools & active leases.
+pub async fn bridge_stdio_streams<R1, W1, R2, W2>(
+    vault: Arc<dyn VaultBackend>,
+    cfg: McpInterceptorConfig,
+    agent_in: R1,
+    agent_out: W1,
+    srv_out: R2,
+    mut srv_in: W2,
+) -> Result<()>
+where
+    R1: AsyncBufRead + Unpin + Send + 'static,
+    W1: AsyncWrite + Unpin + Send + 'static,
+    R2: AsyncBufRead + Unpin + Send + 'static,
+    W2: AsyncWrite + Unpin + Send + 'static,
+{
+    let agent_out = Arc::new(Mutex::new(agent_out));
+    let pending_swaps: Arc<Mutex<HashMap<String, Vec<AuthorizedSwap>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let recent_swaps: Arc<Mutex<Vec<AuthorizedSwap>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let vault_c2s = vault.clone();
+    let cfg_c2s = cfg.clone();
+    let agent_out_c2s = agent_out.clone();
+    let pending_c2s = pending_swaps.clone();
+    let recent_c2s = recent_swaps.clone();
+
+    let c2s_task = tokio::spawn(async move {
+        let mut lines = agent_in.lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parsed: Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!("invalid JSON-RPC from MCP client: {e}");
+                    continue;
+                }
+            };
+            match intercept_mcp_request(vault_c2s.as_ref(), &cfg_c2s, parsed).await {
+                Ok(InterceptOutcome::Forward { payload, swaps }) => {
+                    if !swaps.is_empty() {
+                        if let Some(id_val) = payload.get("id").filter(|v| !v.is_null()) {
+                            pending_c2s
+                                .lock()
+                                .await
+                                .insert(id_val.to_string(), swaps.clone());
+                        }
+                        let mut recent = recent_c2s.lock().await;
+                        for s in swaps {
+                            if !recent.iter().any(|r| r.placeholder == s.placeholder) {
+                                recent.push(s);
+                            }
+                        }
+                    }
+                    let encoded = serde_json::to_string(&payload).unwrap_or_default();
+                    if srv_in.write_all(encoded.as_bytes()).await.is_err()
+                        || srv_in.write_all(b"\n").await.is_err()
+                        || srv_in.flush().await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(InterceptOutcome::Reject { error_response }) => {
+                    let encoded = serde_json::to_string(&error_response).unwrap_or_default();
+                    let mut out = agent_out_c2s.lock().await;
+                    let _ = out.write_all(encoded.as_bytes()).await;
+                    let _ = out.write_all(b"\n").await;
+                    let _ = out.flush().await;
+                }
+                Err(e) => {
+                    error!("MCP intercept error: {e}");
+                }
+            }
+        }
+    });
+
+    let server_id = cfg.server_id.clone();
+    let s2c_task = tokio::spawn(async move {
+        let mut lines = srv_out.lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parsed: Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(_) => {
+                    let mut out = agent_out.lock().await;
+                    let _ = out.write_all(trimmed.as_bytes()).await;
+                    let _ = out.write_all(b"\n").await;
+                    let _ = out.flush().await;
+                    continue;
+                }
+            };
+
+            let mut swaps_for_msg = if let Some(id_val) = parsed.get("id").filter(|v| !v.is_null()) {
+                pending_swaps
+                    .lock()
+                    .await
+                    .remove(&id_val.to_string())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if swaps_for_msg.is_empty() {
+                swaps_for_msg = recent_swaps.lock().await.clone();
+            }
+
+            let scrubbed =
+                scrub_mcp_response(vault.as_ref(), &server_id, parsed, &swaps_for_msg).await;
+            let encoded = serde_json::to_string(&scrubbed).unwrap_or_default();
+            let mut out = agent_out.lock().await;
+            if out.write_all(encoded.as_bytes()).await.is_err()
+                || out.write_all(b"\n").await.is_err()
+                || out.flush().await.is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let _ = tokio::join!(c2s_task, s2c_task);
+    Ok(())
+}
+
+pub async fn run_stdio_mcp_wrapper(
+    vault: Arc<dyn VaultBackend>,
+    cfg: McpInterceptorConfig,
+    command: &str,
+    args: &[String],
+    proxy_env: Option<(&str, Option<&str>)>,
+) -> Result<i32> {
+    let mut cmd = Command::new(command);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    if let Some((proxy_url, ca_cert_path)) = proxy_env {
+        cmd.env("HTTP_PROXY", proxy_url)
+            .env("HTTPS_PROXY", proxy_url)
+            .env("ALL_PROXY", proxy_url);
+        if let Some(ca_path) = ca_cert_path {
+            cmd.env("SSL_CERT_FILE", ca_path)
+                .env("NODE_EXTRA_CA_CERTS", ca_path)
+                .env("REQUESTS_CA_BUNDLE", ca_path);
+        }
+    }
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed spawning MCP server '{command}'"))?;
+    let child_stdin = child.stdin.take().context("missing child stdin")?;
+    let child_stdout = child.stdout.take().context("missing child stdout")?;
+
+    let agent_in = TokioBufReader::new(tokio::io::stdin());
+    let agent_out = tokio::io::stdout();
+    let srv_out = TokioBufReader::new(child_stdout);
+
+    bridge_stdio_streams(vault, cfg, agent_in, agent_out, srv_out, child_stdin).await?;
+    let status = child.wait().await?;
+    Ok(status.code().unwrap_or(1))
+}
+
+/// HTTP / Streamable-HTTP MCP interceptor proxy.
+pub async fn start_http_mcp_proxy(
+    listener: TcpListener,
+    vault: Arc<dyn VaultBackend>,
+    cfg: McpInterceptorConfig,
+    upstream_url: &str,
+    upstream_ca_pem: Option<&[u8]>,
+) -> Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let url = Url::parse(upstream_url).context("parse upstream MCP URL")?;
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(pem) = upstream_ca_pem {
+        let mut reader = BufReader::new(pem);
+        for cert in rustls_pemfile::certs(&mut reader) {
+            root_store.add(cert?)?;
+        }
+    }
+    let tls_cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    let tls_connector = TlsConnector::from(Arc::new(tls_cfg));
+
+    info!(
+        "pellicle MCP HTTP interceptor listening on {} -> {} (server_id={})",
+        listener.local_addr()?,
+        url,
+        cfg.server_id
+    );
+
+    let state = Arc::new(HttpMcpState {
+        vault,
+        cfg,
+        upstream_url: url,
+        tls_connector,
+    });
+
+    loop {
+        let (stream, _) = match listener.accept().await {
+            Ok(c) => c,
+            Err(e) => {
+                error!("mcp http accept failed: {e}");
+                continue;
+            }
+        };
+        let state = state.clone();
+        tokio::spawn(async move {
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req| handle_http_mcp(req, state.clone()));
+            if let Err(e) = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, svc)
+                .await
+            {
+                error!("mcp http connection error: {e}");
+            }
+        });
+    }
+}
+
+struct HttpMcpState {
+    vault: Arc<dyn VaultBackend>,
+    cfg: McpInterceptorConfig,
+    upstream_url: Url,
+    tls_connector: TlsConnector,
+}
+
+async fn handle_http_mcp(
+    req: Request<Incoming>,
+    state: Arc<HttpMcpState>,
+) -> Result<Response<Full<Bytes>>, hyper::Error> {
+    let method = req.method().clone();
+    let req_headers = req.headers().clone();
+    let body_bytes = match req.into_body().collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(e) => {
+            return Ok(Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Full::new(Bytes::from(format!("read body failed: {e}"))))
+                .unwrap());
+        }
+    };
+
+    let mut cfg = state.cfg.clone();
+    if let Some(hdr_lease) = req_headers
+        .get("x-pellicle-lease")
+        .and_then(|v| v.to_str().ok())
+    {
+        if !hdr_lease.trim().is_empty() {
+            cfg.lease_token = Some(hdr_lease.trim().to_string());
+        }
+    }
+
+    let mut active_swaps: Vec<AuthorizedSwap> = Vec::new();
+    let outbound_bytes: Bytes = if !body_bytes.is_empty() {
+        if let Ok(json_val) = serde_json::from_slice::<Value>(&body_bytes) {
+            match intercept_mcp_request(state.vault.as_ref(), &cfg, json_val).await {
+                Ok(InterceptOutcome::Forward { payload, swaps }) => {
+                    active_swaps = swaps;
+                    Bytes::from(serde_json::to_vec(&payload).unwrap_or_default())
+                }
+                Ok(InterceptOutcome::Reject { error_response }) => {
+                    return Ok(Response::builder()
+                        .status(StatusCode::FORBIDDEN)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Full::new(Bytes::from(
+                            serde_json::to_vec(&error_response).unwrap_or_default(),
+                        )))
+                        .unwrap());
+                }
+                Err(e) => {
+                    return Ok(Response::builder()
+                        .status(StatusCode::BAD_GATEWAY)
+                        .body(Full::new(Bytes::from(format!("MCP vault error: {e}"))))
+                        .unwrap());
+                }
+            }
+        } else {
+            body_bytes
+        }
+    } else {
+        body_bytes
+    };
+
+    let host = state.upstream_url.host_str().unwrap_or("localhost");
+    let is_https = state.upstream_url.scheme() == "https";
+    let port = state
+        .upstream_url
+        .port_or_known_default()
+        .unwrap_or(if is_https { 443 } else { 80 });
+    let path_q = match state.upstream_url.query() {
+        Some(q) => format!("{}?{}", state.upstream_url.path(), q),
+        None => state.upstream_url.path().to_string(),
+    };
+
+    let mut out_req = Request::builder().method(method).uri(path_q);
+    {
+        let h = out_req.headers_mut().unwrap();
+        for (name, val) in req_headers.iter() {
+            if name == HOST || name == CONTENT_LENGTH || name.as_str() == "x-pellicle-lease" {
+                continue;
+            }
+            h.append(name.clone(), val.clone());
+        }
+        h.insert(
+            HOST,
+            http::HeaderValue::from_str(&format!("{host}:{port}")).unwrap(),
+        );
+        h.insert(
+            CONTENT_LENGTH,
+            http::HeaderValue::from_str(&outbound_bytes.len().to_string()).unwrap(),
+        );
+    }
+    let out_req = out_req.body(Full::new(outbound_bytes)).unwrap();
+
+    let tcp = match TcpStream::connect((host, port)).await {
+        Ok(s) => s,
+        Err(e) => {
+            return Ok(Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .body(Full::new(Bytes::from(format!("connect upstream mcp: {e}"))))
+                .unwrap());
+        }
+    };
+
+    let resp = if is_https {
+        let sni = ServerName::try_from(host.to_string()).unwrap();
+        let tls = match state.tls_connector.connect(sni, tcp).await {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok(Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .body(Full::new(Bytes::from(format!("tls upstream mcp: {e}"))))
+                    .unwrap());
+            }
+        };
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender.send_request(out_req).await.unwrap()
+    } else {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender.send_request(out_req).await.unwrap()
+    };
+
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    let resp_body = resp.into_body().collect().await.unwrap().to_bytes();
+
+    let final_body = if !active_swaps.is_empty() {
+        if let Ok(json_resp) = serde_json::from_slice::<Value>(&resp_body) {
+            let scrubbed = scrub_mcp_response(
+                state.vault.as_ref(),
+                &state.cfg.server_id,
+                json_resp,
+                &active_swaps,
+            )
+            .await;
+            Bytes::from(serde_json::to_vec(&scrubbed).unwrap_or_default())
+        } else {
+            let (scrubbed, _) = scrub_secrets_in_bytes(&resp_body, &active_swaps);
+            Bytes::from(scrubbed)
+        }
+    } else {
+        resp_body
+    };
+
+    let mut builder = Response::builder().status(status);
+    {
+        let h = builder.headers_mut().unwrap();
+        for (name, val) in resp_headers.iter() {
+            if name == CONTENT_LENGTH {
+                continue;
+            }
+            h.append(name.clone(), val.clone());
+        }
+        h.insert(
+            CONTENT_LENGTH,
+            http::HeaderValue::from_str(&final_body.len().to_string()).unwrap(),
+        );
+    }
+    Ok(builder.body(Full::new(final_body)).unwrap())
+}
