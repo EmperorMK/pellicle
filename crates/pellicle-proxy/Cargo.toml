@@ -12,6 +12,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+libc.workspace = true
 lru.workspace = true
 rcgen.workspace = true
 rustls.workspace = true

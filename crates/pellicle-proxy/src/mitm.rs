@@ -108,6 +108,177 @@ pub async fn start_mitm_proxy(
     }
 }
 
+/// Linux transparent proxy: connections keep their original destination via
+/// iptables DNAT/REDIRECT (SO_ORIGINAL_DST), so tools that ignore proxy
+/// environment variables are still intercepted.
+#[cfg(target_os = "linux")]
+pub async fn start_transparent_proxy(
+    listener: TcpListener,
+    vault: Arc<dyn VaultBackend>,
+    ca: Arc<CertificateAuthority>,
+    config: ProxyConfig,
+) -> Result<()> {
+    let tls_connector = build_upstream_tls_connector(config.upstream_ca_pem.as_deref())?;
+    let addr: SocketAddr = listener.local_addr()?;
+    info!("pellicle-transparent proxy listening on {}", addr);
+
+    let state = Arc::new(ProxyState {
+        vault,
+        ca,
+        tls_connector,
+        config,
+    });
+
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(conn) => conn,
+            Err(e) => {
+                error!("transparent accept failed: {e}");
+                continue;
+            }
+        };
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle_transparent(stream, state).await {
+                warn!("transparent connection from {peer} failed: {e}");
+            }
+        });
+    }
+}
+
+/// Reads the pre-NAT destination of a redirected TCP connection.
+#[cfg(target_os = "linux")]
+fn original_dst(stream: &TcpStream) -> Option<SocketAddr> {
+    use std::os::fd::AsRawFd;
+    // SO_ORIGINAL_DST (Linux): getsockopt(SOL_IP, 80) returns the original sockaddr_in.
+    const SO_ORIGINAL_DST: libc::c_int = 80;
+    let fd = stream.as_raw_fd();
+    let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    let ret = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_IP,
+            SO_ORIGINAL_DST,
+            &mut addr as *mut libc::sockaddr_in as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if ret != 0 {
+        return None;
+    }
+    let ip = std::net::Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
+    let port = u16::from_be(addr.sin_port);
+    Some(SocketAddr::new(ip.into(), port))
+}
+
+/// Extracts the server_name (SNI) from a peeked TLS ClientHello. Every access
+/// is bounds-checked; malformed input yields None instead of a panic.
+fn parse_tls_client_hello_sni(buf: &[u8]) -> Option<String> {
+    if buf.len() < 5 || buf[0] != 0x16 || buf[1] != 0x03 {
+        return None;
+    }
+    let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    let record = buf.get(5..5 + record_len)?;
+    if record.len() < 4 || record[0] != 0x01 {
+        return None;
+    }
+    let hs_len = ((record[1] as usize) << 16) | ((record[2] as usize) << 8) | record[3] as usize;
+    let hs = record.get(4..4 + hs_len)?;
+    let mut i = 2 + 32; // version + random
+    let sid_len = *hs.get(i)? as usize;
+    i += 1 + sid_len;
+    let cs_len = u16::from_be_bytes([*hs.get(i)?, *hs.get(i + 1)?]) as usize;
+    i += 2 + cs_len;
+    let comp_len = *hs.get(i)? as usize;
+    i += 1 + comp_len;
+    let ext_len = u16::from_be_bytes([*hs.get(i)?, *hs.get(i + 1)?]) as usize;
+    i += 2;
+    let exts = hs.get(i..i + ext_len)?;
+    let mut j = 0;
+    while j + 4 <= exts.len() {
+        let ext_type = u16::from_be_bytes([exts[j], exts[j + 1]]);
+        let len = u16::from_be_bytes([exts[j + 2], exts[j + 3]]) as usize;
+        let body = exts.get(j + 4..j + 4 + len)?;
+        if ext_type == 0 {
+            let list_len = u16::from_be_bytes([*body.first()?, *body.get(1)?]) as usize;
+            let list = body.get(2..2 + list_len)?;
+            let mut k = 0;
+            while k + 3 <= list.len() {
+                let name_type = list[k];
+                let name_len = u16::from_be_bytes([list[k + 1], list[k + 2]]) as usize;
+                let name = list.get(k + 3..k + 3 + name_len)?;
+                if name_type == 0 {
+                    return std::str::from_utf8(name).ok().map(str::to_string);
+                }
+                k += 3 + name_len;
+            }
+            return None;
+        }
+        j += 4 + len;
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+async fn handle_transparent(stream: TcpStream, state: Arc<ProxyState>) -> Result<()> {
+    let Some(dest) = original_dst(&stream) else {
+        warn!("transparent connection without an original destination");
+        return Ok(());
+    };
+    let mut peek_buf = [0u8; 8192];
+    let n = stream.peek(&mut peek_buf).await?;
+    if n == 0 {
+        return Ok(());
+    }
+    if peek_buf[0] == 0x16 && peek_buf[1] == 0x03 {
+        let Some(host) = parse_tls_client_hello_sni(&peek_buf[..n]) else {
+            warn!("transparent TLS connection without SNI for {dest}");
+            return Ok(());
+        };
+        let leaf_cfg = state.ca.server_config_for_host(&host)?;
+        let acceptor = TlsAcceptor::from(leaf_cfg);
+        let tls_stream = acceptor.accept(stream).await?;
+        let port = dest.port();
+        let svc = service_fn(move |inner_req| {
+            handle_inner_https_request(inner_req, host.clone(), port, state.clone())
+        });
+        hyper::server::conn::http1::Builder::new()
+            .preserve_header_case(true)
+            .serve_connection(TokioIo::new(tls_stream), svc)
+            .await?;
+    } else {
+        let port = dest.port();
+        let svc = service_fn(move |req| handle_transparent_plain(req, port, state.clone()));
+        hyper::server::conn::http1::Builder::new()
+            .preserve_header_case(true)
+            .serve_connection(TokioIo::new(stream), svc)
+            .await?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn handle_transparent_plain(
+    req: Request<Incoming>,
+    dest_port: u16,
+    state: Arc<ProxyState>,
+) -> Result<Response<Full<Bytes>>, hyper::Error> {
+    let Some(host_hdr) = req.headers().get(HOST).and_then(|v| v.to_str().ok()) else {
+        return Ok(text_response(
+            StatusCode::BAD_REQUEST,
+            "Pellicle: missing Host header",
+        ));
+    };
+    let Some((dest_host, dest_port)) = parse_authority_host_port(host_hdr, dest_port) else {
+        return Ok(text_response(
+            StatusCode::BAD_REQUEST,
+            "Pellicle: invalid Host header",
+        ));
+    };
+    Ok(forward_and_swap(req, dest_host, dest_port, false, state).await)
+}
+
 fn text_response(status: StatusCode, body: impl Into<String>) -> Response<Full<Bytes>> {
     Response::builder()
         .status(status)
@@ -604,4 +775,66 @@ async fn forward_and_swap(
     resp_builder
         .body(Full::new(Bytes::from(scrubbed_body)))
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_tls_client_hello_sni;
+
+    /// Builds a minimal TLS ClientHello record carrying one SNI extension.
+    fn build_client_hello(sni: &str) -> Vec<u8> {
+        let name = sni.as_bytes();
+        let mut body = Vec::new();
+        body.extend_from_slice(&((name.len() as u16) + 3).to_be_bytes());
+        body.push(0); // host_name
+        body.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        body.extend_from_slice(name);
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&[0x00, 0x00]); // server_name
+        ext.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&body);
+
+        let mut hs = Vec::new();
+        hs.extend_from_slice(&[0x03, 0x03]); // legacy version
+        hs.extend_from_slice(&[0u8; 32]); // random
+        hs.push(0); // session id len
+        hs.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher suites
+        hs.extend_from_slice(&[0x01, 0x00]); // compression
+        hs.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        hs.extend_from_slice(&ext);
+
+        let mut record = Vec::new();
+        record.push(0x01); // ClientHello
+        record.extend_from_slice(&[
+            (hs.len() >> 16) as u8,
+            (hs.len() >> 8) as u8,
+            hs.len() as u8,
+        ]);
+        record.extend_from_slice(&hs);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0x16, 0x03, 0x01]);
+        out.extend_from_slice(&(record.len() as u16).to_be_bytes());
+        out.extend_from_slice(&record);
+        out
+    }
+
+    #[test]
+    fn parses_sni_from_client_hello() {
+        assert_eq!(
+            parse_tls_client_hello_sni(&build_client_hello("example.com")).as_deref(),
+            Some("example.com")
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_client_hello() {
+        assert_eq!(parse_tls_client_hello_sni(&[]), None);
+        assert_eq!(parse_tls_client_hello_sni(&[0x16]), None);
+        let hello = build_client_hello("example.com");
+        assert_eq!(parse_tls_client_hello_sni(&hello[..20]), None);
+        let mut bad = hello;
+        bad[0] = 0x17;
+        assert_eq!(parse_tls_client_hello_sni(&bad), None);
+    }
 }

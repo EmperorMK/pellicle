@@ -1091,6 +1091,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "lru",
  "pellicle-core",
  "pellicle-vault",

@@ -1,4 +1,6 @@
 mod config;
+mod mcp_install;
+mod runtime;
 mod ui;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
@@ -276,6 +278,88 @@ enum Commands {
         exfil_mode: ExfilModeArg,
         #[arg(long, value_enum, default_value_t = LeaseFailureArg::FailClosed)]
         lease_failure_mode: LeaseFailureArg,
+    },
+
+    /// Run a command with placeholder env, a scoped lease and the MITM proxy wired in
+    #[command(
+        visible_alias = "shell",
+        after_help = "Examples:\n  pellicle run -- cargo test\n  pellicle run --secret openai -- npm run agent\n  pellicle run          # interactive shell with the environment wired"
+    )]
+    Run {
+        /// Secret IDs to authorize (default: all secrets in the vault)
+        #[arg(long = "secret")]
+        secrets: Vec<String>,
+        /// Lease lifetime in seconds
+        #[arg(long, default_value_t = 3600)]
+        ttl_secs: u64,
+        /// Optional maximum number of lease uses
+        #[arg(long)]
+        max_uses: Option<u64>,
+        /// Agent / worker ID recorded on the lease
+        #[arg(long, default_value = "pellicle-run")]
+        agent: String,
+        /// Do not inject the CA trust environment matrix into the child
+        #[arg(long)]
+        no_ca_env: bool,
+        /// Behavior when a placeholder is sent to an unpinned host
+        #[arg(long, value_enum, default_value_t = ExfilModeArg::PassthroughDummy)]
+        exfil_mode: ExfilModeArg,
+        /// Command to run (defaults to $SHELL)
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+
+    /// Show and install the CA trust wiring used by 'pellicle run'
+    Trust {
+        /// Append the Pellicle CA to user-level trust stores that were found
+        #[arg(long)]
+        install: bool,
+    },
+
+    /// Rewrite MCP host configs so their servers run through 'pellicle mcp-wrap'
+    McpInstall {
+        /// Host to patch: claude-desktop, claude-code, cursor, vscode, windsurf, codex
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit config file path (overrides --host)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Only patch these server names (repeatable; default all stdio servers)
+        #[arg(long = "server")]
+        servers: Vec<String>,
+        /// Lease token put in the wrapped server env (defaults to $PELLICLE_LEASE_TOKEN)
+        #[arg(long, env = "PELLICLE_LEASE_TOKEN")]
+        lease_token: Option<String>,
+        /// Do not write .bak backup files
+        #[arg(long)]
+        no_backup: bool,
+    },
+
+    /// Run a command in a network namespace whose egress is transparently MITM-ed
+    #[command(
+        after_help = "Requires Linux and root (CAP_NET_ADMIN). Examples:\n  sudo pellicle sandbox -- curl https://example.com\n  sudo pellicle sandbox --secret openai -- npm run agent"
+    )]
+    Sandbox {
+        /// Secret IDs to authorize (default: all secrets in the vault)
+        #[arg(long = "secret")]
+        secrets: Vec<String>,
+        /// Lease lifetime in seconds
+        #[arg(long, default_value_t = 3600)]
+        ttl_secs: u64,
+        /// Agent / worker ID recorded on the lease
+        #[arg(long, default_value = "pellicle-sandbox")]
+        agent: String,
+        /// Do not inject the CA trust environment matrix into the child
+        #[arg(long)]
+        no_ca_env: bool,
+        /// DNS server for the namespace (default: first non-loopback from /etc/resolv.conf, else 1.1.1.1)
+        #[arg(long)]
+        dns: Option<String>,
+        /// Keep the network namespace and veth pair after exit (debugging)
+        #[arg(long)]
+        keep: bool,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
     },
 
     /// Run standalone remote vault server (pellicle-vaultd)
@@ -802,6 +886,18 @@ async fn run_cli(
         }
         Commands::Init { ca_dir, force } => {
             return run_init(&cli, &paths, &ca_dir, force, ui);
+        }
+        Commands::Trust { install } => {
+            return runtime::run_trust(&paths.ca_cert, install, ui);
+        }
+        Commands::McpInstall {
+            host,
+            config,
+            servers,
+            lease_token,
+            no_backup,
+        } => {
+            return mcp_install::run_mcp_install(host, config, servers, lease_token, no_backup, ui);
         }
         Commands::Vaultd {
             listen,
@@ -1413,6 +1509,60 @@ async fn run_cli(
                 }
             }
         }
+        Commands::Run {
+            secrets,
+            ttl_secs,
+            max_uses,
+            agent,
+            no_ca_env,
+            exfil_mode,
+            command,
+        } => {
+            runtime::run_with_pellicle(
+                vault,
+                &paths.ca_cert,
+                &paths.ca_key,
+                ui,
+                runtime::RunOptions {
+                    secrets,
+                    ttl_secs,
+                    max_uses,
+                    agent,
+                    no_ca_env,
+                    exfil_mode: exfil_mode.into(),
+                    command,
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+        Commands::Sandbox {
+            secrets,
+            ttl_secs,
+            agent,
+            no_ca_env,
+            dns,
+            keep,
+            command,
+        } => {
+            runtime::run_sandbox(
+                vault,
+                &paths.ca_cert,
+                &paths.ca_key,
+                ui,
+                runtime::SandboxOptions {
+                    secrets,
+                    ttl_secs,
+                    agent,
+                    no_ca_env,
+                    dns,
+                    keep,
+                    command,
+                },
+            )
+            .await?;
+            return Ok(());
+        }
         Commands::Completions { .. }
         | Commands::Config { .. }
         | Commands::Profile { .. }
@@ -1421,7 +1571,9 @@ async fn run_cli(
         | Commands::Quickstart
         | Commands::Doctor { .. }
         | Commands::Init { .. }
-        | Commands::Vaultd { .. } => unreachable!(),
+        | Commands::Vaultd { .. }
+        | Commands::Trust { .. }
+        | Commands::McpInstall { .. } => unreachable!(),
     }
 
     Ok(())
