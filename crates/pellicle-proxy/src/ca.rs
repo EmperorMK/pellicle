@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
 use lru::LruCache;
+use pellicle_core::tls::install_pq_provider;
 use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
-    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::io::BufReader;
@@ -12,14 +13,14 @@ use std::sync::{Arc, Mutex};
 pub struct CertificateAuthority {
     ca_cert_pem: String,
     ca_key_pem: String,
-    ca_cert: Certificate,
-    ca_key: KeyPair,
+    issuer: Issuer<'static, KeyPair>,
     ca_der: CertificateDer<'static>,
     leaf_cache: Mutex<LruCache<String, Arc<rustls::ServerConfig>>>,
 }
 
 impl CertificateAuthority {
     pub fn generate() -> Result<Self> {
+        install_pq_provider();
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![
@@ -37,22 +38,21 @@ impl CertificateAuthority {
         let ca_cert_pem = ca_cert.pem();
         let ca_key_pem = ca_key.serialize_pem();
         let ca_der = ca_cert.der().clone();
+        let issuer = Issuer::new(params, ca_key);
 
         Ok(Self {
             ca_cert_pem,
             ca_key_pem,
-            ca_cert,
-            ca_key,
+            issuer,
             ca_der,
             leaf_cache: Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())),
         })
     }
 
     pub fn from_pem(cert_pem: &str, key_pem: &str) -> Result<Self> {
+        install_pq_provider();
         let ca_key = KeyPair::from_pem(key_pem).context("parse CA private key pem")?;
-        let params = CertificateParams::from_ca_cert_pem(cert_pem)
-            .context("parse CA cert params from pem")?;
-        let ca_cert = params.self_signed(&ca_key)?;
+        let issuer = Issuer::from_ca_cert_pem(cert_pem, ca_key).context("parse CA cert pem")?;
         let mut reader = BufReader::new(cert_pem.as_bytes());
         let ca_der = rustls_pemfile::certs(&mut reader)
             .next()
@@ -61,8 +61,7 @@ impl CertificateAuthority {
         Ok(Self {
             ca_cert_pem: cert_pem.to_string(),
             ca_key_pem: key_pem.to_string(),
-            ca_cert,
-            ca_key,
+            issuer,
             ca_der,
             leaf_cache: Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())),
         })
@@ -85,7 +84,6 @@ impl CertificateAuthority {
             }
         }
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let mut params = CertificateParams::new(vec![normalized.clone()])?;
         params.is_ca = IsCa::NoCa;
         params.key_usages = vec![
@@ -98,8 +96,7 @@ impl CertificateAuthority {
         params.distinguished_name = dn;
 
         let leaf_key = KeyPair::generate()?;
-        let leaf_cert = params.signed_by(&leaf_key, &self.ca_cert, &self.ca_key)?;
-
+        let leaf_cert = params.signed_by(&leaf_key, &self.issuer)?;
         let leaf_der = leaf_cert.der().clone();
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
 

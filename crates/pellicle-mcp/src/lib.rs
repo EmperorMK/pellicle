@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use pellicle_core::{
-    apply_swaps_to_bytes, find_placeholders_in_bytes, now_unix_secs, scrub_secrets_in_bytes,
-    AuditEvent, AuditEventKind, AuthorizedSwap, DenialReason, ExfilMode, LeaseFailureMode,
-    ResolveRequest, TargetContext, VaultBackend,
+    apply_swaps_to_bytes, find_placeholders_in_bytes, install_pq_provider, now_unix_secs,
+    scrub_secrets_in_bytes, AuditEvent, AuditEventKind, AuthorizedSwap, DenialReason, ExfilMode,
+    LeaseFailureMode, ResolveRequest, TargetContext, VaultBackend,
 };
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use http::{Request, Response, StatusCode};
@@ -423,7 +423,7 @@ pub async fn start_http_mcp_proxy(
     upstream_url: &str,
     upstream_ca_pem: Option<&[u8]>,
 ) -> Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_pq_provider();
     let url = Url::parse(upstream_url).context("parse upstream MCP URL")?;
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use pellicle_core::{
-    AuditEventKind, ExfilMode, HostPin, IssueLeaseInput, LeaseFailureMode, RegisterSecretInput,
-    VaultBackend,
+    install_pq_provider, AuditEventKind, ExfilMode, HostPin, IssueLeaseInput, LeaseFailureMode,
+    RegisterSecretInput, VaultBackend,
 };
 use pellicle_proxy::{start_mitm_proxy, CertificateAuthority, ProxyConfig};
 use pellicle_vault::{start_vault_server, LocalVault, RemoteVaultClient, VaultServerConfig};
@@ -10,7 +10,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use rcgen::{CertificateParams, KeyPair};
+use rcgen::{CertificateParams, Issuer, KeyPair};
 use rustls::pki_types::{CertificateDer, ServerName};
 use std::io::BufReader;
 use std::net::SocketAddr;
@@ -28,7 +28,7 @@ async fn spawn_mock_https_server(
     server_key_pem: &str,
     echo_secret_back: bool,
 ) -> (SocketAddr, Arc<Mutex<Vec<CapturedRequest>>>) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_pq_provider();
     let mut cert_reader = BufReader::new(server_cert_pem.as_bytes());
     let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
         .collect::<Result<Vec<_>, _>>()
@@ -107,13 +107,14 @@ fn generate_localhost_cert() -> (String, String, String) {
     ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
     let ca_key = KeyPair::generate().unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = Issuer::new(ca_params, ca_key);
 
     let mut leaf_params =
         CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()]).unwrap();
     leaf_params.is_ca = rcgen::IsCa::NoCa;
     leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
     let leaf_key = KeyPair::generate().unwrap();
-    let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_issuer).unwrap();
 
     (ca_cert.pem(), leaf_cert.pem(), leaf_key.serialize_pem())
 }
@@ -128,7 +129,7 @@ async fn send_via_mitm_proxy(
     body: &str,
     lease_header: Option<&str>,
 ) -> (StatusCode, String, Option<String>) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_pq_provider();
     let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
     let authority = format!("{connect_host}:{connect_port}");
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

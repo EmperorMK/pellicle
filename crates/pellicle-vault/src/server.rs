@@ -1,7 +1,8 @@
 use crate::crypto::ct_eq;
 use bytes::Bytes;
 use pellicle_core::{
-    AuditEvent, IssueLeaseInput, RegisterSecretInput, ResolveRequest, VaultBackend, VaultError,
+    install_pq_provider, AuditEvent, IssueLeaseInput, RegisterSecretInput, ResolveRequest,
+    VaultBackend, VaultError,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -55,7 +56,7 @@ fn extract_bearer(req: &Request<Incoming>) -> Option<&str> {
 }
 
 fn build_tls_acceptor(cert_pem: &[u8], key_pem: &[u8]) -> Result<TlsAcceptor, VaultError> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_pq_provider();
     let mut cert_reader = BufReader::new(cert_pem);
     let certs = rustls_pemfile::certs(&mut cert_reader)
         .collect::<Result<Vec<_>, _>>()

@@ -8,6 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+pub mod tls;
+
+pub use tls::install_pq_provider;
+
 mod zeroizing_serde {
     use super::*;
     pub fn serialize<S: Serializer>(val: &Zeroizing<String>, s: S) -> Result<S::Ok, S::Error> {

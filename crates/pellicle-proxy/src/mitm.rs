@@ -2,7 +2,7 @@ use crate::ca::CertificateAuthority;
 use anyhow::Result;
 use bytes::Bytes;
 use pellicle_core::{
-    apply_swaps_to_bytes, find_placeholders_in_bytes, normalize_host, now_unix_secs,
+    apply_swaps_to_bytes, find_placeholders_in_bytes, install_pq_provider, normalize_host, now_unix_secs,
     parse_authority_host_port, scrub_secrets_in_bytes, AuditEvent, AuditEventKind,
     AuthorizedSwap, DenialReason, ExfilMode, LeaseFailureMode, ResolveRequest, TargetContext,
     VaultBackend,
@@ -51,7 +51,7 @@ struct ProxyState {
 }
 
 fn build_upstream_tls_connector(custom_ca_pem: Option<&[u8]>) -> Result<TlsConnector> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_pq_provider();
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(pem) = custom_ca_pem {

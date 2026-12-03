@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use pellicle_core::{
-    AuditEvent, CapabilityLease, IssueLeaseInput, RegisterSecretInput, ResolveDecision,
-    ResolveRequest, SecretMetadata, UndoResult, VaultBackend, VaultError,
+    install_pq_provider, AuditEvent, CapabilityLease, IssueLeaseInput, RegisterSecretInput,
+    ResolveDecision, ResolveRequest, SecretMetadata, UndoResult, VaultBackend, VaultError,
 };
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -29,7 +29,7 @@ impl RemoteVaultClient {
         auth_token: impl Into<String>,
         custom_ca_pem: Option<&[u8]>,
     ) -> Result<Self, VaultError> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_pq_provider();
         let url = Url::parse(base_url)
             .map_err(|e| VaultError::Transport(format!("invalid vault url '{base_url}': {e}")))?;
 
