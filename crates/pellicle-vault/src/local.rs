@@ -683,12 +683,19 @@ impl VaultBackend for LocalVault {
                     server_id,
                     tool_name,
                     cleartext,
+                    command_hash,
+                    upstream_url,
                     ..
                 } => {
                     let mut matched = false;
                     let mut allowed = false;
                     for pin in &secret.pinned_mcp_servers {
-                        if pin.matches(server_id, tool_name.as_deref()) {
+                        if pin.matches_identity(
+                            server_id,
+                            tool_name.as_deref(),
+                            command_hash.as_deref(),
+                            upstream_url.as_deref(),
+                        ) {
                             matched = true;
                             if !cleartext || pin.allow_cleartext {
                                 allowed = true;
@@ -734,7 +741,7 @@ impl VaultBackend for LocalVault {
                         DenialReason::McpPinMismatch,
                         AuditEventKind::McpPinMismatchBlockedOrDummy,
                         format!(
-                            "mcp server '{}' tool '{}' is not pinned for secret '{}'; real credential withheld",
+                            "mcp server '{}' tool '{}' is not pinned for secret '{}' (server, tool, or recorded command/URL identity mismatch); real credential withheld",
                             server_id,
                             tool_name.as_deref().unwrap_or("*"),
                             secret.id

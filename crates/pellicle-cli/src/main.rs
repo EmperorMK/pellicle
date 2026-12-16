@@ -9,10 +9,10 @@ use config::{
     expand_user_alias, load_config, resolve_config, save_config, PellicleConfig, ProfileConfig,
 };
 use pellicle_core::{
-    ensure_private_dir, now_unix_secs, same_directory, write_file_exclusive, write_private_file,
-    write_private_file_exclusive, write_state_file_atomic, AuditEventKind, ExfilMode, HostPin,
-    IssueLeaseInput, LeaseFailureMode, McpPin, RegisterSecretInput, ResolveRequest, TargetContext,
-    VaultBackend,
+    ensure_private_dir, mcp_command_hash, normalize_mcp_upstream_url, now_unix_secs,
+    same_directory, write_file_exclusive, write_private_file, write_private_file_exclusive,
+    write_state_file_atomic, AuditEventKind, ExfilMode, HostPin, IssueLeaseInput, LeaseFailureMode,
+    McpPin, RegisterSecretInput, ResolveRequest, TargetContext, VaultBackend,
 };
 use pellicle_mcp::{run_stdio_mcp_wrapper, start_http_mcp_proxy, McpInterceptorConfig};
 use pellicle_proxy::{cert_fingerprint_pem, start_mitm_proxy, CertificateAuthority, ProxyConfig};
@@ -307,6 +307,10 @@ enum Commands {
         /// shaped names are refused.
         #[arg(long = "pass-env")]
         pass_env: Vec<String>,
+        /// Expected command hash from 'pellicle mcp-hash'; a
+        /// different command is refused before spawning
+        #[arg(long)]
+        command_hash: Option<String>,
         /// Command and arguments for the MCP server (after --)
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -337,6 +341,18 @@ enum Commands {
         /// Bearer. Required when --listen is not loopback.
         #[arg(long, env = "PELLICLE_PROXY_AUTH_TOKEN")]
         proxy_auth_token: Option<String>,
+        /// Browser origin allowed to call this proxy (repeatable).
+        /// Other origins are refused; same-host origins are allowed.
+        #[arg(long = "allow-origin")]
+        allowed_origins: Vec<String>,
+    },
+
+    /// Print the identity hash of an MCP stdio command, for
+    /// 'secret add --pin-mcp-command-hash'
+    McpHash {
+        /// Command and arguments (after --)
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
     },
 
     /// Run a command with placeholder env, a scoped lease and the MITM proxy wired in
@@ -554,6 +570,18 @@ enum SecretAction {
         /// Pin to MCP server id (repeatable)
         #[arg(long = "pin-mcp")]
         pin_mcps: Vec<String>,
+        /// Bind MCP pins to this exact stdio command (whitespace
+        /// split), recorded as a command hash. A wrap of a different
+        /// command under the same server id will not match.
+        #[arg(long = "pin-mcp-command", conflicts_with = "pin_mcp_command_hash")]
+        pin_mcp_command: Option<String>,
+        /// Bind MCP pins to this command hash from 'pellicle mcp-hash'
+        #[arg(long = "pin-mcp-command-hash")]
+        pin_mcp_command_hash: Option<String>,
+        /// Bind MCP pins to this HTTP upstream URL. An interceptor
+        /// pointed at a different upstream will not match.
+        #[arg(long = "pin-mcp-url")]
+        pin_mcp_url: Option<String>,
         /// Restrict host pins to this HTTP method (repeatable).
         /// Without it, host pins allow any method and Pellicle warns.
         #[arg(long = "pin-method", conflicts_with = "pin_any_method")]
@@ -1313,6 +1341,10 @@ async fn run_cli(
         Commands::Alias { action } => {
             return handle_alias(action, cfg, cfg_path, ui);
         }
+        Commands::McpHash { command } => {
+            safe_println(&mcp_command_hash(&command[0], &command[1..]));
+            return Ok(());
+        }
         Commands::Tutorial => {
             return run_tutorial(ui).await;
         }
@@ -1463,6 +1495,9 @@ async fn run_cli(
                 replace,
                 pin_hosts,
                 pin_mcps,
+                pin_mcp_command,
+                pin_mcp_command_hash,
+                pin_mcp_url,
                 pin_methods,
                 pin_paths,
                 pin_tools,
@@ -1558,12 +1593,38 @@ async fn run_cli(
                         })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
+                let pin_command_hash = match (&pin_mcp_command, &pin_mcp_command_hash) {
+                    (Some(command), _) => {
+                        let parts: Vec<String> =
+                            command.split_whitespace().map(|p| p.to_string()).collect();
+                        if parts.is_empty() {
+                            return Err(CliError::usage("--pin-mcp-command must not be empty."));
+                        }
+                        Some(mcp_command_hash(&parts[0], &parts[1..]))
+                    }
+                    (None, Some(hash)) => Some(hash.to_ascii_lowercase()),
+                    (None, None) => None,
+                };
+                let pin_upstream_url = match &pin_mcp_url {
+                    Some(url) => Some(normalize_mcp_upstream_url(url).ok_or_else(|| {
+                        CliError::usage(format!(
+                            "--pin-mcp-url '{url}' is not a valid http(s) upstream URL without userinfo, query, or fragment."
+                        ))
+                    })?),
+                    None => None,
+                };
+                if !pin_mcps.is_empty() && pin_command_hash.is_none() && pin_upstream_url.is_none()
+                {
+                    ui.warn("MCP pins are not identity-bound. Add --pin-mcp-command or --pin-mcp-url so a different server under the same id cannot receive the secret.");
+                }
                 let parsed_mcps: Vec<McpPin> = pin_mcps
                     .into_iter()
                     .map(|id| {
                         let mut pin = McpPin::server(id);
                         pin.allow_cleartext = allow_cleartext;
                         pin.allow_argument_swap = allow_argument_swap;
+                        pin.command_hash = pin_command_hash.clone();
+                        pin.upstream_url = pin_upstream_url.clone();
                         if !pin_tools.is_empty() {
                             pin = pin.with_tools(pin_tools.clone());
                         }
@@ -2114,6 +2175,7 @@ async fn run_cli(
             http_proxy,
             ca_cert_path,
             pass_env,
+            command_hash,
             command,
         } => {
             if ui.dry_run {
@@ -2139,6 +2201,7 @@ async fn run_cli(
                             .map(LeaseFailureMode::from)
                             .unwrap_or(paths.lease_failure_mode),
                         pass_env,
+                        command_hash,
                         ..Default::default()
                     },
                     &cmd,
@@ -2163,6 +2226,7 @@ async fn run_cli(
             exfil_mode,
             lease_failure_mode,
             proxy_auth_token,
+            allowed_origins,
         } => {
             if ui.dry_run {
                 ui.info(&format!(
@@ -2193,6 +2257,7 @@ async fn run_cli(
                             .map(LeaseFailureMode::from)
                             .unwrap_or(paths.lease_failure_mode),
                         client_auth_token: proxy_auth_token,
+                        allowed_origins,
                         ..Default::default()
                     },
                     &upstream,
@@ -2289,7 +2354,8 @@ async fn run_cli(
         | Commands::Vaultd { .. }
         | Commands::Trust { .. }
         | Commands::McpInstall { .. }
-        | Commands::McpUninstall { .. } => unreachable!(),
+        | Commands::McpUninstall { .. }
+        | Commands::McpHash { .. } => unreachable!(),
     }
 
     Ok(())

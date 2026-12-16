@@ -168,6 +168,35 @@ can read, including local Pellicle state. It does not isolate a hostile
 same-user process. The name is kept for compatibility; treat it as
 egress shaping.
 
+## MCP identity binding
+
+An MCP pin can be bound to the exact server identity recorded at
+registration, not just a server id string an impostor can reuse:
+
+- Stdio: `pellicle secret add --pin-mcp github --pin-mcp-command "npx -y github-mcp"`
+  records a SHA-256 hash of the command and arguments (also
+  available from `pellicle mcp-hash -- npx -y github-mcp` for
+  `--pin-mcp-command-hash`). `pellicle mcp-wrap` presents the hash
+  of the command it actually spawns on every resolve, and a
+  different command under the same server id does not match the
+  pin. The hash binds the command line, not the binary contents: a
+  replaced binary at the same path with the same arguments hashes
+  the same.
+- HTTP: `--pin-mcp-url https://mcp.example.com/mcp` records the
+  normalized upstream URL, and `pellicle mcp-http` presents the
+  identity of the upstream it actually proxies to.
+
+Unbound pins keep matching on server id and tool only, and the CLI
+warns when you register one. Batch requests, notifications, object
+keys, placeholders outside `params`, and MCP HTTP request headers
+all go through the same pin, identity, lease accounting, and audit
+as ordinary tool calls; in Block mode a batch with any denied
+element is rejected whole. The MCP HTTP proxy requires a client
+auth token on non-loopback binds, refuses foreign browser Origins
+(same-host or `--allow-origin` only), and on loopback without a
+token requires a loopback Host header, so DNS rebinding cannot
+drive it from a browser.
+
 ## Registration and leases
 
 Registering a secret id that already exists is an error unless

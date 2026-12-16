@@ -10,9 +10,9 @@ use pellicle_core::limits;
 use pellicle_core::{
     apply_swaps_to_bytes, check_header_limits, connection_header_tokens,
     find_placeholders_in_bytes, header_must_strip, install_pq_provider, is_credential_slot_name,
-    now_unix_secs, sanitize_child_env, scrub_secrets_in_bytes, AuditEvent, AuditEventKind,
-    AuthorizedSwap, DenialReason, ExfilMode, LeaseFailureMode, ResolveRequest, ScrubCache,
-    TargetContext, VaultBackend,
+    mcp_command_hash, normalize_mcp_upstream_url, now_unix_secs, sanitize_child_env,
+    scrub_secrets_in_bytes, AuditEvent, AuditEventKind, AuthorizedSwap, DenialReason, ExfilMode,
+    LeaseFailureMode, ResolveRequest, ScrubCache, TargetContext, VaultBackend,
 };
 use rustls::pki_types::ServerName;
 use serde_json::{json, Value};
@@ -47,6 +47,20 @@ pub struct McpInterceptorConfig {
     /// Set by the HTTP proxy when the upstream is cleartext HTTP, so
     /// the vault can enforce per-pin cleartext opt-in. Stdio is false.
     pub upstream_cleartext: bool,
+    /// Identity of the stdio command being wrapped, computed by the
+    /// wrapper. Pins recorded with a command hash only match this.
+    pub command_hash: Option<String>,
+    /// Normalized identity of the HTTP upstream, set by the HTTP
+    /// proxy. Pins recorded with an upstream URL only match this.
+    pub upstream_url: Option<String>,
+    /// Browser origins allowed to call the MCP HTTP proxy in
+    /// addition to same-host origins. Any other Origin is refused,
+    /// which blocks DNS-rebinding style browser attacks.
+    pub allowed_origins: Vec<String>,
+    /// Set by the HTTP proxy when it binds loopback without a
+    /// client token: the Host header must then be a loopback name
+    /// or address, so a rebound public hostname cannot reach it.
+    pub loopback_only_host: bool,
 }
 
 impl std::fmt::Debug for McpInterceptorConfig {
@@ -78,6 +92,10 @@ impl Default for McpInterceptorConfig {
             pass_env: Vec::new(),
             client_auth_token: None,
             upstream_cleartext: false,
+            command_hash: None,
+            upstream_url: None,
+            allowed_origins: Vec::new(),
+            loopback_only_host: false,
         }
     }
 }
@@ -107,7 +125,14 @@ fn collect_placeholders_from_json(val: &Value, out: &mut Vec<String>) {
             }
         }
         Value::Object(map) => {
-            for (_, v) in map {
+            for (key, v) in map {
+                // Object keys are covered too: a placeholder used as
+                // a key is still a credential on the wire.
+                for p in find_placeholders_in_bytes(key.as_bytes()) {
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
                 collect_placeholders_from_json(v, out);
             }
         }
@@ -160,8 +185,27 @@ fn swap_json_strings(val: &mut Value, swaps: &[AuthorizedSwap], key_context: Opt
             }
         }
         Value::Object(map) => {
-            for (key, v) in map.iter_mut() {
-                swap_json_strings(v, swaps, Some(key.as_str()));
+            let old = std::mem::take(map);
+            for (key, mut v) in old {
+                swap_json_strings(&mut v, swaps, Some(key.as_str()));
+                // A key that is exactly the placeholder (or the pin
+                // opted in to arbitrary positions) swaps as well.
+                let key_swaps: Vec<AuthorizedSwap> = swaps
+                    .iter()
+                    .filter(|swap| swap.allow_argument_swap || key.trim() == swap.placeholder)
+                    .cloned()
+                    .collect();
+                let new_key = if key_swaps.is_empty() {
+                    key
+                } else {
+                    let (replaced, count) = apply_swaps_to_bytes(key.as_bytes(), &key_swaps);
+                    if count > 0 {
+                        String::from_utf8_lossy(&replaced).into_owned()
+                    } else {
+                        key
+                    }
+                };
+                map.insert(new_key, v);
             }
         }
         _ => {}
@@ -203,7 +247,53 @@ fn scrub_json_strings(val: &mut Value, swaps: &[AuthorizedSwap]) -> usize {
     hits
 }
 
+/// Intercepts one MCP message or a JSON-RPC batch. Every element
+/// of a batch goes through pin, identity, lease accounting, and
+/// audit individually; if any element is rejected in Block or
+/// fail-closed mode the whole batch is rejected, so a batch cannot
+/// smuggle a denied element past a forwarded one. Notifications
+/// (method without id) are intercepted exactly like requests.
 pub async fn intercept_mcp_request(
+    vault: &dyn VaultBackend,
+    cfg: &McpInterceptorConfig,
+    msg: Value,
+) -> Result<InterceptOutcome> {
+    if let Value::Array(items) = msg {
+        if items.is_empty() || items.len() > 64 {
+            return Ok(InterceptOutcome::Reject {
+                error_response: json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {"code": -32600, "message": "Pellicle: invalid or oversized JSON-RPC batch"}
+                }),
+            });
+        }
+        let mut payloads = Vec::new();
+        let mut all_swaps = Vec::new();
+        let mut errors = Vec::new();
+        for item in items {
+            match intercept_mcp_single(vault, cfg, item).await? {
+                InterceptOutcome::Forward { payload, swaps } => {
+                    payloads.push(payload);
+                    all_swaps.extend(swaps);
+                }
+                InterceptOutcome::Reject { error_response } => errors.push(error_response),
+            }
+        }
+        if !errors.is_empty() {
+            return Ok(InterceptOutcome::Reject {
+                error_response: Value::Array(errors),
+            });
+        }
+        return Ok(InterceptOutcome::Forward {
+            payload: Value::Array(payloads),
+            swaps: all_swaps,
+        });
+    }
+    intercept_mcp_single(vault, cfg, msg).await
+}
+
+async fn intercept_mcp_single(
     vault: &dyn VaultBackend,
     cfg: &McpInterceptorConfig,
     mut msg: Value,
@@ -213,12 +303,6 @@ pub async fn intercept_mcp_request(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    if method.is_empty() {
-        return Ok(InterceptOutcome::Forward {
-            payload: msg,
-            swaps: Vec::new(),
-        });
-    }
 
     let tool_name = if method == "tools/call" {
         msg.get("params")
@@ -229,10 +313,13 @@ pub async fn intercept_mcp_request(
         None
     };
 
+    // Placeholders anywhere in the message count, not only in
+    // params: object keys, nested structures, and fields outside
+    // params all go through pin, lease, and audit. Swapping itself
+    // stays inside params credential slots; an authorized
+    // placeholder outside params stays the dummy on the wire.
     let mut placeholders = Vec::new();
-    if let Some(params) = msg.get("params") {
-        collect_placeholders_from_json(params, &mut placeholders);
-    }
+    collect_placeholders_from_json(&msg, &mut placeholders);
 
     if placeholders.is_empty() {
         return Ok(InterceptOutcome::Forward {
@@ -249,6 +336,8 @@ pub async fn intercept_mcp_request(
                 tool_name: tool_name.clone(),
                 method: method.clone(),
                 cleartext: cfg.upstream_cleartext,
+                command_hash: cfg.command_hash.clone(),
+                upstream_url: cfg.upstream_url.clone(),
             },
             lease_token: cfg.lease_token.clone(),
         })
@@ -496,14 +585,30 @@ where
             match intercept_mcp_request(vault_c2s.as_ref(), &cfg_c2s, parsed).await {
                 Ok(InterceptOutcome::Forward { payload, swaps }) => {
                     if !swaps.is_empty() {
-                        if let Some(id_val) = payload.get("id").filter(|v| !v.is_null()) {
-                            let mut pending = pending_c2s.lock().await;
-                            if pending.len() >= limits::MAX_PENDING_MCP_SWAPS {
-                                if let Some(oldest) = pending.keys().next().cloned() {
-                                    pending.remove(&oldest);
+                        {
+                            let ids: Vec<String> = match &payload {
+                                Value::Array(items) => items
+                                    .iter()
+                                    .filter_map(|item| item.get("id").filter(|v| !v.is_null()))
+                                    .map(|id| id.to_string())
+                                    .collect(),
+                                _ => payload
+                                    .get("id")
+                                    .filter(|v| !v.is_null())
+                                    .map(|id| vec![id.to_string()])
+                                    .unwrap_or_default(),
+                            };
+                            if !ids.is_empty() {
+                                let mut pending = pending_c2s.lock().await;
+                                for id in ids {
+                                    if pending.len() >= limits::MAX_PENDING_MCP_SWAPS {
+                                        if let Some(oldest) = pending.keys().next().cloned() {
+                                            pending.remove(&oldest);
+                                        }
+                                    }
+                                    pending.insert(id, swaps.clone());
                                 }
                             }
-                            pending.insert(id_val.to_string(), swaps.clone());
                         }
                         recent_c2s.lock().unwrap().record(&swaps);
                     }
@@ -633,6 +738,21 @@ pub async fn run_stdio_mcp_wrapper(
     args: &[String],
     proxy_env: Option<(&str, Option<&str>)>,
 ) -> Result<i32> {
+    // Identity binding: the actual command hash is presented to the
+    // vault on every resolve. If the operator recorded an expected
+    // hash in the config, a different command is refused before
+    // spawning anything.
+    let mut cfg = cfg;
+    let actual_hash = mcp_command_hash(command, args);
+    if let Some(expected) = &cfg.command_hash {
+        if !expected.eq_ignore_ascii_case(&actual_hash) {
+            anyhow::bail!(
+                "MCP command identity mismatch for server '{}': expected command hash {expected}, actual {actual_hash}; refusing to spawn",
+                cfg.server_id
+            );
+        }
+    }
+    cfg.command_hash = Some(actual_hash);
     let mut cmd = Command::new(command);
     // Never inherit the parent environment: it may hold the master key,
     // vault or lease tokens, or real secrets. Start from an allowlist.
@@ -730,6 +850,20 @@ pub async fn start_http_mcp_proxy(
     let url = Url::parse(upstream_url).context("parse upstream MCP URL")?;
     let mut cfg = cfg;
     cfg.upstream_cleartext = url.scheme() == "http";
+    let normalized_upstream = normalize_mcp_upstream_url(upstream_url)
+        .context("upstream MCP URL cannot be normalized for identity binding")?;
+    if let Some(expected) = &cfg.upstream_url {
+        if expected != &normalized_upstream {
+            anyhow::bail!(
+                "MCP upstream identity mismatch for server '{}': expected {expected}, actual {normalized_upstream}; refusing to start",
+                cfg.server_id
+            );
+        }
+    }
+    cfg.upstream_url = Some(normalized_upstream);
+    if listen_addr.ip().is_loopback() && cfg.client_auth_token.is_none() {
+        cfg.loopback_only_host = true;
+    }
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(pem) = upstream_ca_pem {
@@ -816,7 +950,7 @@ async fn handle_http_mcp(
     state: Arc<HttpMcpState>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let method = req.method().clone();
-    let req_headers = req.headers().clone();
+    let mut req_headers = req.headers().clone();
     if let Err(e) = check_header_limits(
         req_headers
             .iter()
@@ -836,6 +970,60 @@ async fn handle_http_mcp(
                 StatusCode::BAD_REQUEST,
                 "duplicate or invalid Host header",
             ));
+        }
+    }
+    // Browser origin and DNS-rebinding checks. A request carrying
+    // an Origin must be same-host or explicitly allowed; when the
+    // proxy is loopback without a client token, Host itself must be
+    // loopback, so a public name rebound to 127.0.0.1 cannot drive
+    // the interceptor from a browser.
+    {
+        let host_value = req_headers
+            .get(HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let host_name = host_value
+            .rsplit_once(':')
+            .map(|(h, _)| h.trim_matches(['[', ']']).to_string())
+            .unwrap_or_else(|| host_value.trim_matches(['[', ']']).to_string());
+        if state.cfg.loopback_only_host {
+            let loopback = host_name.eq_ignore_ascii_case("localhost")
+                || host_name
+                    .parse::<std::net::IpAddr>()
+                    .map(|ip| ip.is_loopback())
+                    .unwrap_or(false);
+            if !loopback {
+                return Ok(mcp_error(
+                    StatusCode::FORBIDDEN,
+                    "Host header is not loopback; refusing possible DNS rebinding",
+                ));
+            }
+        }
+        if let Some(origin) = req_headers.get("origin").and_then(|v| v.to_str().ok()) {
+            let origin = origin.trim();
+            let origin_host = origin
+                .split_once("://")
+                .map(|(_, rest)| {
+                    rest.split(['/', ':'])
+                        .next()
+                        .unwrap_or("")
+                        .trim_matches(['[', ']'])
+                        .to_string()
+                })
+                .unwrap_or_default();
+            let allowed = state
+                .cfg
+                .allowed_origins
+                .iter()
+                .any(|allowed| allowed == origin)
+                || (!origin_host.is_empty() && origin_host.eq_ignore_ascii_case(&host_name));
+            if !allowed {
+                return Ok(mcp_error(
+                    StatusCode::FORBIDDEN,
+                    "Origin is not allowed for this MCP proxy",
+                ));
+            }
         }
     }
     if let Some(expected) = &state.cfg.client_auth_token {
@@ -940,6 +1128,98 @@ async fn handle_http_mcp(
     } else {
         body_bytes
     };
+
+    // Placeholders in request headers go through the same pin,
+    // identity, lease accounting, and audit as body placeholders,
+    // and swap only when authorized. Pellicle control and
+    // hop-by-hop headers are excluded; they are stripped below.
+    {
+        let mut header_placeholders: Vec<String> = Vec::new();
+        for (name, val) in req_headers.iter() {
+            if name.as_str() == "x-pellicle-lease"
+                || name.as_str() == "x-pellicle-proxy-auth"
+                || header_must_strip(name.as_str(), &[])
+            {
+                continue;
+            }
+            for ph in find_placeholders_in_bytes(val.as_bytes()) {
+                if !header_placeholders.contains(&ph) {
+                    header_placeholders.push(ph);
+                }
+            }
+        }
+        if !header_placeholders.is_empty() {
+            let tool_name = serde_json::from_slice::<Value>(&outbound_bytes)
+                .ok()
+                .and_then(|v| {
+                    if v.get("method").and_then(|m| m.as_str()) == Some("tools/call") {
+                        v.get("params")
+                            .and_then(|p| p.get("name"))
+                            .and_then(|n| n.as_str())
+                            .map(|s| s.to_string())
+                    } else {
+                        None
+                    }
+                });
+            let decision = match state
+                .vault
+                .resolve_and_authorize(ResolveRequest {
+                    placeholders: header_placeholders,
+                    target: TargetContext::Mcp {
+                        server_id: cfg.server_id.clone(),
+                        tool_name,
+                        method: "headers".to_string(),
+                        cleartext: cfg.upstream_cleartext,
+                        command_hash: cfg.command_hash.clone(),
+                        upstream_url: cfg.upstream_url.clone(),
+                    },
+                    lease_token: cfg.lease_token.clone(),
+                })
+                .await
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    return Ok(mcp_error(
+                        StatusCode::BAD_GATEWAY,
+                        &format!("MCP vault error: {e}"),
+                    ))
+                }
+            };
+            for denied in &decision.denied {
+                let reject = match &denied.reason {
+                    DenialReason::McpPinMismatch | DenialReason::HostPinMismatch => {
+                        cfg.exfil_mode == ExfilMode::Block
+                    }
+                    DenialReason::CleartextSwapDenied | DenialReason::Denied => true,
+                    DenialReason::Lease(_) => {
+                        cfg.lease_failure_mode == LeaseFailureMode::FailClosed
+                    }
+                };
+                if reject {
+                    return Ok(mcp_error(
+                        StatusCode::FORBIDDEN,
+                        "Pellicle: credential swap denied for MCP request header",
+                    ));
+                }
+            }
+            if !decision.swaps.is_empty() {
+                let mut swapped_headers = http::HeaderMap::new();
+                for (name, val) in req_headers.iter() {
+                    let (swapped, _) = apply_swaps_to_bytes(val.as_bytes(), &decision.swaps);
+                    match http::HeaderValue::from_bytes(&swapped) {
+                        Ok(hv) => {
+                            swapped_headers.append(name.clone(), hv);
+                        }
+                        Err(_) => {
+                            swapped_headers.append(name.clone(), val.clone());
+                        }
+                    }
+                }
+                req_headers = swapped_headers;
+                active_swaps.extend(decision.swaps);
+            }
+        }
+    }
 
     let host = state
         .upstream_url

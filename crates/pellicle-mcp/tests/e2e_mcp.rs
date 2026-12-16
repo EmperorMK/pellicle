@@ -32,6 +32,8 @@ async fn e2e_stdio_mcp_pinning_swap_and_scrub() {
                 allow_cleartext: true,
                 allow_argument_swap: false,
                 allow_any_tool: false,
+                command_hash: None,
+                upstream_url: None,
             }],
             replace: false,
         })

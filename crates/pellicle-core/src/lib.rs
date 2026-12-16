@@ -569,6 +569,61 @@ pub struct McpPin {
     /// pin with no allowed tools matches nothing.
     #[serde(default)]
     pub allow_any_tool: bool,
+    /// Identity binding for stdio servers: SHA-256 of the exact
+    /// command and arguments recorded at registration. When set, a
+    /// wrap of a different command under the same server id does
+    /// not match the pin. See `mcp_command_hash`.
+    #[serde(default)]
+    pub command_hash: Option<String>,
+    /// Identity binding for HTTP servers: normalized upstream URL
+    /// recorded at registration. When set, an interceptor pointed
+    /// at a different upstream does not match the pin.
+    #[serde(default)]
+    pub upstream_url: Option<String>,
+}
+
+/// SHA-256 over a stdio MCP command and its arguments, length
+/// prefixed so argument boundaries cannot be smuggled. This binds a
+/// pin to the exact command line, not to the binary contents: a
+/// replaced binary at the same path with the same arguments hashes
+/// the same, which the README states plainly.
+pub fn mcp_command_hash(command: &str, args: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"pellicle-mcp-command:v1:");
+    for part in std::iter::once(command).chain(args.iter().map(String::as_str)) {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// Normalizes an MCP upstream URL for identity binding: lowercase
+/// scheme and host, explicit port, normalized path, and no
+/// userinfo, query, or fragment. Two spellings of the same upstream
+/// normalize identically; anything ambiguous is rejected.
+pub fn normalize_mcp_upstream_url(raw: &str) -> Option<String> {
+    let (scheme, rest) = raw.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    if rest.contains('@') || rest.contains('?') || rest.contains('#') {
+        return None;
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, format!("/{p}")),
+        None => (rest, "/".to_string()),
+    };
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let (host, port) = parse_authority_host_port(authority, default_port)?;
+    let path = normalize_path(&path)?;
+    let host_part = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    Some(format!("{scheme}://{host_part}:{port}{path}"))
 }
 
 impl McpPin {
@@ -581,7 +636,19 @@ impl McpPin {
             allow_cleartext: false,
             allow_argument_swap: false,
             allow_any_tool: true,
+            command_hash: None,
+            upstream_url: None,
         }
+    }
+
+    pub fn with_command_hash(mut self, hash: String) -> Self {
+        self.command_hash = Some(hash);
+        self
+    }
+
+    pub fn with_upstream_url(mut self, url: String) -> Self {
+        self.upstream_url = Some(url);
+        self
     }
 
     pub fn with_tools(mut self, tools: Vec<String>) -> Self {
@@ -600,12 +667,55 @@ impl McpPin {
                 self.server_id
             ));
         }
+        if let Some(hash) = &self.command_hash {
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "MCP pin for '{}' has an invalid command hash: use the SHA-256 hex from 'pellicle mcp-hash'",
+                    self.server_id
+                ));
+            }
+        }
+        if let Some(url) = &self.upstream_url {
+            if normalize_mcp_upstream_url(url).as_deref() != Some(url.as_str()) {
+                return Err(format!(
+                    "MCP pin for '{}' has a non-normalized upstream URL '{url}'",
+                    self.server_id
+                ));
+            }
+        }
         Ok(())
     }
 
     pub fn matches(&self, server_id: &str, tool_name: Option<&str>) -> bool {
+        self.matches_identity(server_id, tool_name, None, None)
+    }
+
+    /// Pin match including identity binding. A pin with a recorded
+    /// command hash or upstream URL only matches a target presenting
+    /// exactly that identity; a target presenting none does not
+    /// match a bound pin. Unbound pins (registered before identity
+    /// binding, or deliberately) match on server id and tool only.
+    pub fn matches_identity(
+        &self,
+        server_id: &str,
+        tool_name: Option<&str>,
+        command_hash: Option<&str>,
+        upstream_url: Option<&str>,
+    ) -> bool {
         if self.server_id != server_id {
             return false;
+        }
+        if let Some(expected) = &self.command_hash {
+            match command_hash {
+                Some(actual) if actual.eq_ignore_ascii_case(expected) => {}
+                _ => return false,
+            }
+        }
+        if let Some(expected) = &self.upstream_url {
+            match upstream_url {
+                Some(actual) if actual == expected => {}
+                _ => return false,
+            }
         }
         if self.allowed_tools.is_empty() {
             return self.allow_any_tool;
@@ -838,6 +948,12 @@ pub enum TargetContext {
         /// True for a cleartext HTTP MCP upstream. Stdio is false.
         #[serde(default)]
         cleartext: bool,
+        /// Identity of the actual stdio command being wrapped.
+        #[serde(default)]
+        command_hash: Option<String>,
+        /// Normalized identity of the actual HTTP upstream.
+        #[serde(default)]
+        upstream_url: Option<String>,
     },
 }
 
