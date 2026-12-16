@@ -1,18 +1,21 @@
 use crate::crypto::ct_eq;
 use bytes::Bytes;
 use pellicle_core::{
-    install_pq_provider, AuditEvent, IssueLeaseInput, RegisterSecretInput, ResolveRequest,
+    install_pq_provider, now_unix_secs, AuditEvent, AuditEventKind, DenialReason,
+    DeniedPlaceholder, IssueLeaseInput, RegisterSecretInput, ResolveDecision, ResolveRequest,
     VaultBackend, VaultError,
 };
 use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::io::BufReader;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tracing::{error, info};
@@ -23,6 +26,181 @@ pub struct VaultServerConfig {
     pub admin_token: String,
     pub tls_cert_pem: Option<Vec<u8>>,
     pub tls_key_pem: Option<Vec<u8>>,
+    /// Max /v1/resolve calls per source IP per minute. Resolve is an
+    /// extraction oracle if unthrottled, even with generic denials.
+    pub resolve_rate_limit_per_minute: u32,
+    /// Max failed auth attempts per source IP per minute before
+    /// further attempts get 429.
+    pub auth_failure_limit_per_minute: u32,
+}
+
+impl Default for VaultServerConfig {
+    fn default() -> Self {
+        Self {
+            proxy_token: String::new(),
+            admin_token: String::new(),
+            tls_cert_pem: None,
+            tls_key_pem: None,
+            resolve_rate_limit_per_minute: 1200,
+            auth_failure_limit_per_minute: 30,
+        }
+    }
+}
+
+pub const MIN_VAULT_TOKEN_LEN: usize = 32;
+
+/// Fail-closed validation, run before serving and available to CLIs so
+/// they can error before printing a success banner. Empty or short
+/// tokens, proxy == admin, one-sided TLS, and cleartext beyond
+/// loopback are all hard errors, never silent downgrades.
+pub fn validate_vault_server_config(
+    config: &VaultServerConfig,
+    listen_addr: SocketAddr,
+) -> Result<(), VaultError> {
+    for (name, token) in [
+        ("proxy token", &config.proxy_token),
+        ("admin token", &config.admin_token),
+    ] {
+        if token.is_empty() {
+            return Err(VaultError::Unauthorized);
+        }
+        if token.len() < MIN_VAULT_TOKEN_LEN {
+            return Err(VaultError::Storage(format!(
+                "vaultd {name} must be at least {MIN_VAULT_TOKEN_LEN} characters"
+            )));
+        }
+    }
+    if ct_eq(config.proxy_token.as_bytes(), config.admin_token.as_bytes()) {
+        return Err(VaultError::Storage(
+            "vaultd proxy token and admin token must be different".into(),
+        ));
+    }
+    match (&config.tls_cert_pem, &config.tls_key_pem) {
+        (Some(_), Some(_)) | (None, None) => {}
+        _ => {
+            return Err(VaultError::Storage(
+                "vaultd TLS config is one-sided: pass both --tls-cert and --tls-key, or neither for loopback only".into(),
+            ));
+        }
+    }
+    if !listen_addr.ip().is_loopback() && config.tls_cert_pem.is_none() {
+        return Err(VaultError::Storage(format!(
+            "refusing vaultd on non-loopback {listen_addr} without TLS: bearer tokens and resolved secrets must not travel in cleartext"
+        )));
+    }
+    if config.resolve_rate_limit_per_minute == 0 || config.auth_failure_limit_per_minute == 0 {
+        return Err(VaultError::Storage(
+            "vaultd rate limits must be greater than zero".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Sliding-window per-IP rate limiter.
+#[derive(Default)]
+struct RateLimiter {
+    hits: Mutex<HashMap<(IpAddr, &'static str), VecDeque<Instant>>>,
+}
+
+impl RateLimiter {
+    /// Records a hit and returns true when still within `limit` hits
+    /// in the last minute.
+    fn allow(&self, ip: IpAddr, bucket: &'static str, limit: u32) -> bool {
+        let now = Instant::now();
+        let mut hits = self.hits.lock().unwrap();
+        let queue = hits.entry((ip, bucket)).or_default();
+        while let Some(front) = queue.front() {
+            if now.duration_since(*front) >= Duration::from_secs(60) {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        if queue.len() >= limit as usize {
+            return false;
+        }
+        queue.push_back(now);
+        true
+    }
+
+    /// True when the bucket is already at the limit, without
+    /// recording a hit. Used for auth failures so successful auth is
+    /// not throttled by its own traffic.
+    fn is_limited(&self, ip: IpAddr, bucket: &'static str, limit: u32) -> bool {
+        let now = Instant::now();
+        let mut hits = self.hits.lock().unwrap();
+        let queue = hits.entry((ip, bucket)).or_default();
+        while let Some(front) = queue.front() {
+            if now.duration_since(*front) >= Duration::from_secs(60) {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        queue.len() >= limit as usize
+    }
+}
+
+fn cap_bytes(value: &mut String, max: usize) {
+    if value.len() > max {
+        let mut end = max;
+        while end > 0 && !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        value.truncate(end);
+    }
+}
+
+/// Server-stamps and byte-caps an audit event, and stops the proxy
+/// token forging server-generated events (lease issued/revoked,
+/// secret injected, pin or lease denials, undo). The proxy may only
+/// report events it genuinely originates: domain fronting rejections
+/// and response scrubbing.
+fn sanitize_audit_event(
+    mut event: AuditEvent,
+    is_admin: bool,
+) -> Result<AuditEvent, Response<Full<Bytes>>> {
+    if !is_admin
+        && !matches!(
+            event.kind,
+            AuditEventKind::DomainFrontingRejected | AuditEventKind::ResponseScrubbed
+        )
+    {
+        return Err(err_response(
+            StatusCode::FORBIDDEN,
+            "proxy token may only record domain-fronting and response-scrubbed audit events",
+        ));
+    }
+    event.timestamp = now_unix_secs();
+    cap_bytes(&mut event.destination, 512);
+    cap_bytes(&mut event.detail, 1024);
+    for field in [
+        &mut event.secret_id,
+        &mut event.lease_id,
+        &mut event.agent_id,
+    ] {
+        if let Some(value) = field {
+            cap_bytes(value, 128);
+        }
+    }
+    Ok(event)
+}
+
+/// Collapses denial detail for proxy-scoped callers so resolve cannot
+/// be used as an oracle distinguishing unknown placeholders, pin
+/// mismatches, and revoked or expired leases.
+fn genericize_decision(decision: &mut ResolveDecision) {
+    for denied in &mut decision.denied {
+        denied.secret_id = "redacted".to_string();
+        denied.reason = DenialReason::Denied;
+    }
+    for placeholder in decision.unknown_placeholders.drain(..) {
+        decision.denied.push(DeniedPlaceholder {
+            secret_id: "redacted".to_string(),
+            placeholder,
+            reason: DenialReason::Denied,
+        });
+    }
 }
 
 #[derive(Deserialize)]
@@ -77,13 +255,14 @@ pub async fn start_vault_server(
     vault: Arc<dyn VaultBackend>,
     config: VaultServerConfig,
 ) -> Result<(), VaultError> {
+    let addr: SocketAddr = listener
+        .local_addr()
+        .map_err(|e| VaultError::Transport(e.to_string()))?;
+    validate_vault_server_config(&config, addr)?;
     let tls_acceptor = match (&config.tls_cert_pem, &config.tls_key_pem) {
         (Some(cert), Some(key)) => Some(build_tls_acceptor(cert, key)?),
         _ => None,
     };
-    let addr: SocketAddr = listener
-        .local_addr()
-        .map_err(|e| VaultError::Transport(e.to_string()))?;
     info!(
         "pellicle-vaultd listening on {} (tls={})",
         addr,
@@ -91,8 +270,9 @@ pub async fn start_vault_server(
     );
 
     let cfg = Arc::new(config);
+    let limiter = Arc::new(RateLimiter::default());
     loop {
-        let (stream, _peer) = match listener.accept().await {
+        let (stream, peer) = match listener.accept().await {
             Ok(conn) => conn,
             Err(e) => {
                 error!("vaultd accept error: {e}");
@@ -101,10 +281,11 @@ pub async fn start_vault_server(
         };
         let vault = vault.clone();
         let cfg = cfg.clone();
+        let limiter = limiter.clone();
         let tls = tls_acceptor.clone();
         tokio::spawn(async move {
             let service = service_fn(move |req| {
-                handle_vault_http(req, vault.clone(), cfg.clone())
+                handle_vault_http(req, peer, vault.clone(), cfg.clone(), limiter.clone())
             });
             if let Some(acceptor) = tls {
                 match acceptor.accept(stream).await {
@@ -134,8 +315,10 @@ pub async fn start_vault_server(
 
 async fn handle_vault_http(
     req: Request<Incoming>,
+    peer: SocketAddr,
     vault: Arc<dyn VaultBackend>,
     cfg: Arc<VaultServerConfig>,
+    limiter: Arc<RateLimiter>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -147,29 +330,56 @@ async fn handle_vault_http(
         ));
     }
 
+    if limiter.is_limited(peer.ip(), "auth_failure", cfg.auth_failure_limit_per_minute) {
+        return Ok(err_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many authentication failures",
+        ));
+    }
     let Some(token) = extract_bearer(&req) else {
+        limiter.allow(peer.ip(), "auth_failure", cfg.auth_failure_limit_per_minute);
         return Ok(err_response(StatusCode::UNAUTHORIZED, "missing bearer token"));
     };
     let is_admin = ct_eq(token.as_bytes(), cfg.admin_token.as_bytes());
     let is_proxy = ct_eq(token.as_bytes(), cfg.proxy_token.as_bytes()) || is_admin;
 
     if !is_proxy {
+        limiter.allow(peer.ip(), "auth_failure", cfg.auth_failure_limit_per_minute);
         return Ok(err_response(StatusCode::UNAUTHORIZED, "invalid token"));
     }
 
-    let body_bytes = match req.into_body().collect().await {
+    // Byte-cap request bodies: audit posts are small, everything else
+    // fits in 1 MiB. Unbounded collect would be a memory DoS.
+    let body_cap = if path == "/v1/audit" { 16 * 1024 } else { 1024 * 1024 };
+    let body_bytes = match Limited::new(req.into_body(), body_cap).collect().await {
         Ok(b) => b.to_bytes(),
-        Err(e) => return Ok(err_response(StatusCode::BAD_REQUEST, format!("body read failed: {e}"))),
+        Err(_) => {
+            return Ok(err_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body too large",
+            ))
+        }
     };
 
     // Proxy-scoped endpoints (least privilege: cannot list or extract secrets, cannot mint/revoke leases)
     if method == Method::POST && path == "/v1/resolve" {
+        if !limiter.allow(peer.ip(), "resolve", cfg.resolve_rate_limit_per_minute) {
+            return Ok(err_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "resolve rate limit exceeded",
+            ));
+        }
         let resolve_req: ResolveRequest = match serde_json::from_slice(&body_bytes) {
             Ok(v) => v,
             Err(e) => return Ok(err_response(StatusCode::BAD_REQUEST, format!("invalid json: {e}"))),
         };
         return match vault.resolve_and_authorize(resolve_req).await {
-            Ok(decision) => Ok(json_response(StatusCode::OK, &decision)),
+            Ok(mut decision) => {
+                if !is_admin {
+                    genericize_decision(&mut decision);
+                }
+                Ok(json_response(StatusCode::OK, &decision))
+            }
             Err(e) => Ok(err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
         };
     }
@@ -178,6 +388,10 @@ async fn handle_vault_http(
         let ev: AuditEvent = match serde_json::from_slice(&body_bytes) {
             Ok(v) => v,
             Err(e) => return Ok(err_response(StatusCode::BAD_REQUEST, format!("invalid json: {e}"))),
+        };
+        let ev = match sanitize_audit_event(ev, is_admin) {
+            Ok(ev) => ev,
+            Err(resp) => return Ok(resp),
         };
         return match vault.record_audit(ev).await {
             Ok(()) => Ok(json_response(StatusCode::OK, &serde_json::json!({"ok": true}))),

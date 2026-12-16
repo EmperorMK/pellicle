@@ -809,6 +809,12 @@ async fn forward_and_swap(
                                 ),
                             );
                         }
+                        DenialReason::Denied => {
+                            return text_response(
+                                StatusCode::FORBIDDEN,
+                                "Pellicle: credential swap denied",
+                            );
+                        }
                         DenialReason::Lease(reason) => {
                             if state.config.lease_failure_mode == LeaseFailureMode::FailClosed {
                                 return text_response(

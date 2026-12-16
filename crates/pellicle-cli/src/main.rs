@@ -16,8 +16,8 @@ use pellicle_core::{
 use pellicle_mcp::{run_stdio_mcp_wrapper, start_http_mcp_proxy, McpInterceptorConfig};
 use pellicle_proxy::{start_mitm_proxy, CertificateAuthority, ProxyConfig};
 use pellicle_vault::{
-    decode_master_key_hex, generate_master_key, start_vault_server, LocalVault, RemoteVaultClient,
-    VaultServerConfig,
+    decode_master_key_hex, generate_master_key, start_vault_server,
+    validate_vault_server_config, LocalVault, RemoteVaultClient, VaultServerConfig,
 };
 use serde_json::json;
 use std::fs;
@@ -997,23 +997,28 @@ async fn run_cli(
                 CliError::network(format!("Could not bind vaultd on '{listen}': {e}"))
                     .with_hint("Try a different --listen port, e.g. 127.0.0.1:8901.")
             })?;
+            // Fail closed on weak/equal tokens, one-sided TLS, or
+            // cleartext beyond loopback before claiming to listen.
+            let server_config = VaultServerConfig {
+                proxy_token,
+                admin_token,
+                tls_cert_pem: cert_pem,
+                tls_key_pem: key_pem,
+                ..Default::default()
+            };
+            let listen_addr = listener
+                .local_addr()
+                .map_err(|e| CliError::network(format!("Could not read vaultd address: {e}")))?;
+            validate_vault_server_config(&server_config, listen_addr)
+                .map_err(CliError::from_vault_error)?;
             ui.success(&format!(
                 "pellicle-vaultd listening on {} (tls={})",
                 ui.cyan(&listen),
-                cert_pem.is_some()
+                server_config.tls_cert_pem.is_some()
             ));
             ui.info(&ui.dim("Press Ctrl+C to stop gracefully."));
             tokio::select! {
-                res = start_vault_server(
-                    listener,
-                    vault,
-                    VaultServerConfig {
-                        proxy_token,
-                        admin_token,
-                        tls_cert_pem: cert_pem,
-                        tls_key_pem: key_pem,
-                    },
-                ) => {
+                res = start_vault_server(listener, vault, server_config) => {
                     res.map_err(CliError::from_vault_error)?;
                 }
                 _ = tokio::signal::ctrl_c() => {

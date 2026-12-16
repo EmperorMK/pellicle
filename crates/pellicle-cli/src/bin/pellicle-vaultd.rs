@@ -2,7 +2,8 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use pellicle_core::{same_directory, write_private_file_exclusive, VaultBackend};
 use pellicle_vault::{
-    decode_master_key_hex, generate_master_key, start_vault_server, LocalVault, VaultServerConfig,
+    decode_master_key_hex, generate_master_key, start_vault_server,
+    validate_vault_server_config, LocalVault, VaultServerConfig,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -86,18 +87,17 @@ async fn main() -> Result<()> {
     let cert_pem = args.tls_cert.as_ref().map(fs::read).transpose()?;
     let key_pem = args.tls_key.as_ref().map(fs::read).transpose()?;
     let listener = TcpListener::bind(&args.listen).await?;
+    let server_config = VaultServerConfig {
+        proxy_token: args.proxy_token,
+        admin_token: args.admin_token,
+        tls_cert_pem: cert_pem,
+        tls_key_pem: key_pem,
+        ..Default::default()
+    };
+    validate_vault_server_config(&server_config, listener.local_addr()?)?;
 
     tokio::select! {
-        res = start_vault_server(
-            listener,
-            vault,
-            VaultServerConfig {
-                proxy_token: args.proxy_token,
-                admin_token: args.admin_token,
-                tls_cert_pem: cert_pem,
-                tls_key_pem: key_pem,
-            },
-        ) => {
+        res = start_vault_server(listener, vault, server_config) => {
             res?;
         }
         _ = tokio::signal::ctrl_c() => {

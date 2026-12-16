@@ -30,8 +30,38 @@ impl RemoteVaultClient {
         custom_ca_pem: Option<&[u8]>,
     ) -> Result<Self, VaultError> {
         install_pq_provider();
+        let auth_token = auth_token.into();
+        if auth_token.len() < crate::server::MIN_VAULT_TOKEN_LEN {
+            return Err(VaultError::Transport(format!(
+                "vault token must be at least {} characters",
+                crate::server::MIN_VAULT_TOKEN_LEN
+            )));
+        }
         let url = Url::parse(base_url)
             .map_err(|e| VaultError::Transport(format!("invalid vault url '{base_url}': {e}")))?;
+        match url.scheme() {
+            "https" => {}
+            "http" => {
+                // Bearer tokens and resolved secrets must not travel
+                // in cleartext beyond this host.
+                let host = url.host_str().unwrap_or("");
+                let loopback = host.eq_ignore_ascii_case("localhost")
+                    || host
+                        .parse::<std::net::IpAddr>()
+                        .map(|ip| ip.is_loopback())
+                        .unwrap_or(false);
+                if !loopback {
+                    return Err(VaultError::Transport(format!(
+                        "refusing http:// vault url for non-loopback host '{host}': use https://"
+                    )));
+                }
+            }
+            other => {
+                return Err(VaultError::Transport(format!(
+                    "unsupported vault url scheme '{other}': use https:// (http:// only for loopback)"
+                )));
+            }
+        }
 
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -50,7 +80,7 @@ impl RemoteVaultClient {
 
         Ok(Self {
             base_url: url,
-            auth_token: auth_token.into(),
+            auth_token,
             tls_connector: TlsConnector::from(Arc::new(tls_cfg)),
         })
     }

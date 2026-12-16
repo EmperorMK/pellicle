@@ -232,6 +232,18 @@ pub async fn intercept_mcp_request(
                     }),
                 });
             }
+            DenialReason::Denied => {
+                return Ok(InterceptOutcome::Reject {
+                    error_response: json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "error": {
+                            "code": -32006,
+                            "message": "Pellicle: credential swap denied"
+                        }
+                    }),
+                });
+            }
             DenialReason::Lease(reason) => {
                 if cfg.lease_failure_mode == LeaseFailureMode::FailClosed {
                     return Ok(InterceptOutcome::Reject {
@@ -647,7 +659,17 @@ async fn handle_http_mcp(
     {
         let h = out_req.headers_mut().unwrap();
         for (name, val) in req_headers.iter() {
-            if name == HOST || name == CONTENT_LENGTH || name.as_str() == "x-pellicle-lease" || name.as_str() == "x-pellicle-proxy-auth" {
+            // Never forward Pellicle control headers upstream. When
+            // client auth is configured, Authorization carried the
+            // proxy credential, so it is stripped too rather than
+            // leaked to the MCP upstream.
+            if name == HOST
+                || name == CONTENT_LENGTH
+                || name.as_str() == "x-pellicle-lease"
+                || name.as_str() == "x-pellicle-proxy-auth"
+                || (state.cfg.client_auth_token.is_some()
+                    && name.as_str() == "authorization")
+            {
                 continue;
             }
             h.append(name.clone(), val.clone());

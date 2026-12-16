@@ -447,6 +447,11 @@ pub enum DenialReason {
     /// Pin matched but the swap would go over cleartext and the pin
     /// does not opt in to cleartext.
     CleartextSwapDenied,
+    /// Generic denial returned to proxy-scoped vaultd callers. The
+    /// detailed reason (pin mismatch vs revoked vs unknown) would turn
+    /// resolve into an oracle for probing secrets and leases, so the
+    /// server collapses every denial to this for the proxy token.
+    Denied,
     Lease(LeaseDenialReason),
 }
 

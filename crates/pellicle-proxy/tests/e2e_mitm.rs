@@ -449,10 +449,11 @@ async fn e2e_isolated_container_remote_vaultd_tls() {
             vault_listener,
             vault_store,
             VaultServerConfig {
-                proxy_token: "proxy-scoped-tok".into(),
-                admin_token: "admin-super-tok".into(),
+                proxy_token: "proxy-scoped-token-0123456789abcdef".into(),
+                admin_token: "admin-super-token-0123456789abcdef".into(),
                 tls_cert_pem: Some(vault_cert_bytes),
                 tls_key_pem: Some(vault_key.as_bytes().to_vec()),
+                ..Default::default()
             },
         )
         .await
@@ -462,14 +463,14 @@ async fn e2e_isolated_container_remote_vaultd_tls() {
     let vault_url = format!("https://127.0.0.1:{}", vault_addr.port());
     // Worker/proxy side ONLY gets proxy-scoped RemoteVaultClient (zero vault files on disk!)
     let proxy_remote_client = Arc::new(
-        RemoteVaultClient::new(&vault_url, "proxy-scoped-tok", Some(vault_ca.as_bytes())).unwrap(),
+        RemoteVaultClient::new(&vault_url, "proxy-scoped-token-0123456789abcdef", Some(vault_ca.as_bytes())).unwrap(),
     );
     // Least-privilege verification: proxy_token CANNOT list secrets or revoke leases
     assert!(proxy_remote_client.list_secrets().await.is_err());
 
     let admin_remote_client = RemoteVaultClient::new(
         &vault_url,
-        "admin-super-tok",
+        "admin-super-token-0123456789abcdef",
         Some(vault_ca.as_bytes()),
     )
     .unwrap();
@@ -532,5 +533,7 @@ async fn e2e_isolated_container_remote_vaultd_tls() {
     )
     .await;
     assert_eq!(status_after, StatusCode::FORBIDDEN);
-    assert!(body_after.contains("Revoked"));
+    // Proxy-scoped resolve returns a generic denial, not the detailed
+    // reason: no oracle for lease state through the proxy token.
+    assert!(!body_after.contains("Revoked"), "body leaked detail: {body_after}");
 }
