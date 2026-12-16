@@ -4,7 +4,13 @@ All notable changes to Pellicle are recorded here. The format is
 based on Keep a Changelog, and the project uses semantic
 versioning once it leaves 0.1.x.
 
-## [Unreleased]
+## [0.1.0] (prepared 2026-12-16, not yet published)
+
+Initial public release: local encrypted vault, capability leases,
+MITM and transparent proxies with placeholder swapping, MCP stdio
+and HTTP interception, vaultd for split deployments, and egress
+shaping via network namespaces. The audit-hardening work below is
+part of this first release.
 
 ### Added
 
@@ -68,9 +74,3 @@ versioning once it leaves 0.1.x.
   `.generation` sidecar file with the vault for rollback
   detection.
 
-## [0.1.0]
-
-Initial release: local encrypted vault, capability leases, MITM
-and transparent proxies with placeholder swapping, MCP stdio and
-HTTP interception, vaultd for split deployments, and egress
-shaping via network namespaces.
