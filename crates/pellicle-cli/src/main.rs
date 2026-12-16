@@ -232,8 +232,12 @@ enum Commands {
         ca_key: Option<PathBuf>,
 
         /// Default capability lease token bound to this proxy listener
-        #[arg(long, env = "PELLICLE_LEASE_TOKEN")]
+        #[arg(long, env = "PELLICLE_LEASE_TOKEN", conflicts_with = "lease_token_file")]
         lease_token: Option<String>,
+        /// File (mode 0600) holding the lease token, instead of
+        /// passing it on the command line or in the environment
+        #[arg(long, env = "PELLICLE_LEASE_TOKEN_FILE")]
+        lease_token_file: Option<PathBuf>,
 
         /// Behavior when a placeholder is sent to an unpinned host
         #[arg(long, value_enum, default_value_t = ExfilModeArg::PassthroughDummy)]
@@ -270,8 +274,11 @@ enum Commands {
     McpWrap {
         #[arg(long)]
         server_id: String,
-        #[arg(long, env = "PELLICLE_LEASE_TOKEN")]
+        #[arg(long, env = "PELLICLE_LEASE_TOKEN", conflicts_with = "lease_token_file")]
         lease_token: Option<String>,
+        /// File (mode 0600) holding the lease token
+        #[arg(long, env = "PELLICLE_LEASE_TOKEN_FILE")]
+        lease_token_file: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = ExfilModeArg::PassthroughDummy)]
         exfil_mode: ExfilModeArg,
         #[arg(long, value_enum, default_value_t = LeaseFailureArg::FailClosed)]
@@ -300,8 +307,11 @@ enum Commands {
         server_id: String,
         #[arg(long)]
         upstream: String,
-        #[arg(long, env = "PELLICLE_LEASE_TOKEN")]
+        #[arg(long, env = "PELLICLE_LEASE_TOKEN", conflicts_with = "lease_token_file")]
         lease_token: Option<String>,
+        /// File (mode 0600) holding the lease token
+        #[arg(long, env = "PELLICLE_LEASE_TOKEN_FILE")]
+        lease_token_file: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = ExfilModeArg::PassthroughDummy)]
         exfil_mode: ExfilModeArg,
         #[arg(long, value_enum, default_value_t = LeaseFailureArg::FailClosed)]
@@ -369,9 +379,34 @@ enum Commands {
         /// Only patch these server names (repeatable; default all stdio servers)
         #[arg(long = "server")]
         servers: Vec<String>,
-        /// Lease token put in the wrapped server env (defaults to $PELLICLE_LEASE_TOKEN)
+        /// Lease token for wrapped servers. Written to a 0600 token
+        /// file; host configs only reference the file path, never the
+        /// token itself. Defaults to $PELLICLE_LEASE_TOKEN.
         #[arg(long, env = "PELLICLE_LEASE_TOKEN")]
         lease_token: Option<String>,
+        /// Lease token file to reference in host configs (default:
+        /// ~/.config/pellicle/mcp-lease-token when a token is given)
+        #[arg(long, env = "PELLICLE_LEASE_TOKEN_FILE")]
+        lease_token_file: Option<PathBuf>,
+        /// Do not write .bak backup files
+        #[arg(long)]
+        no_backup: bool,
+        /// Unwrap servers instead of wrapping them
+        #[arg(long)]
+        uninstall: bool,
+    },
+
+    /// Reverse 'pellicle mcp-install': unwrap MCP host config servers
+    McpUninstall {
+        /// Host to patch: claude-desktop, claude-code, cursor, vscode, windsurf, codex
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit config file path (overrides --host)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Only patch these server names (repeatable; default all)
+        #[arg(long = "server")]
+        servers: Vec<String>,
         /// Do not write .bak backup files
         #[arg(long)]
         no_backup: bool,
@@ -794,6 +829,46 @@ fn parse_host_pin_with(raw: &str, allow_any_port: bool) -> Result<HostPin, CliEr
     }
 }
 
+/// Resolves a lease token from the direct value or a 0600 token
+/// file. The file form keeps the token out of command lines, host
+/// configs, and shell history.
+fn resolve_lease_token(
+    token: Option<String>,
+    token_file: Option<PathBuf>,
+) -> Result<Option<String>, CliError> {
+    if let Some(path) = token_file {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::metadata(&path) {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    eprintln!(
+                        "WARNING: lease token file {} has mode {mode:o}; tighten it to 0600.",
+                        path.display()
+                    );
+                }
+            }
+        }
+        let raw = fs::read_to_string(&path).map_err(|e| {
+            CliError::not_initialized(format!(
+                "Could not read lease token file {}: {e}",
+                path.display()
+            ))
+            .with_hint("Write a lease token there with mode 0600, or pass --lease-token.")
+        })?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(CliError::usage(format!(
+                "Lease token file {} is empty.",
+                path.display()
+            )));
+        }
+        return Ok(Some(trimmed));
+    }
+    Ok(token)
+}
+
 fn load_ca(cert_path: &Path, key_path: &Path) -> Result<Arc<CertificateAuthority>, CliError> {
     if !cert_path.exists() {
         return Err(CliError::not_initialized("MITM Root CA certificate not found.")
@@ -946,6 +1021,51 @@ async fn main() {
     }
 }
 
+/// Placeholder env map for mcp-install substitution. Best effort: if
+/// no vault is initialized or it cannot be read (for example a
+/// proxy-scoped remote token, which cannot list secrets), install
+/// still proceeds, scrubbing credential shaped env entries, and the
+/// warning says substitution was skipped.
+async fn placeholder_env_for_install(
+    cli: &Cli,
+    paths: &EffectivePaths,
+    ui: &Ui,
+) -> (std::collections::BTreeMap<String, String>, Option<String>) {
+    if paths.remote_vault.is_none() && !paths.vault.exists() {
+        return (
+            Default::default(),
+            Some(
+                "No vault found: host config env entries cannot be substituted with placeholders; credential shaped entries will be removed instead. Run 'pellicle init' and register secrets first to get placeholders."
+                    .to_string(),
+            ),
+        );
+    }
+    match open_backend(cli, paths, ui) {
+        Ok(vault) => match vault.list_secrets().await {
+            Ok(secrets) => (
+                secrets
+                    .into_iter()
+                    .map(|s| (s.env_var, s.placeholder))
+                    .collect(),
+                None,
+            ),
+            Err(e) => (
+                Default::default(),
+                Some(format!(
+                    "Could not list secrets for placeholder substitution ({e}); credential shaped host config env entries will be removed instead of substituted."
+                )),
+            ),
+        },
+        Err(e) => (
+            Default::default(),
+            Some(format!(
+                "Could not open the vault for placeholder substitution ({}); credential shaped host config env entries will be removed instead of substituted.",
+                e.message
+            )),
+        ),
+    }
+}
+
 async fn run_cli(
     mut cli: Cli,
     cfg: &mut PellicleConfig,
@@ -1023,9 +1143,47 @@ async fn run_cli(
             config,
             servers,
             lease_token,
+            lease_token_file,
+            no_backup,
+            uninstall,
+        } => {
+            let (placeholder_env, placeholder_warning) =
+                placeholder_env_for_install(&cli, &paths, ui).await;
+            return mcp_install::run_mcp_install(
+                mcp_install::McpInstallOptions {
+                    host,
+                    config,
+                    servers,
+                    lease_token,
+                    lease_token_file,
+                    no_backup,
+                    uninstall,
+                    placeholder_env,
+                    placeholder_warning,
+                },
+                ui,
+            );
+        }
+        Commands::McpUninstall {
+            host,
+            config,
+            servers,
             no_backup,
         } => {
-            return mcp_install::run_mcp_install(host, config, servers, lease_token, no_backup, ui);
+            return mcp_install::run_mcp_install(
+                mcp_install::McpInstallOptions {
+                    host,
+                    config,
+                    servers,
+                    lease_token: None,
+                    lease_token_file: None,
+                    no_backup,
+                    uninstall: true,
+                    placeholder_env: Default::default(),
+                    placeholder_warning: None,
+                },
+                ui,
+            );
         }
         Commands::Vaultd {
             listen,
@@ -1599,6 +1757,7 @@ async fn run_cli(
             ca_cert,
             ca_key,
             lease_token,
+            lease_token_file,
             exfil_mode,
             lease_failure_mode,
             proxy_auth_token,
@@ -1606,6 +1765,7 @@ async fn run_cli(
             allowed_destinations,
             allow_private_ips,
         } => {
+            let lease_token = resolve_lease_token(lease_token, lease_token_file)?;
             let listen_addr = listen.unwrap_or(paths.default_listen.clone());
             let ca_cert_path = ca_cert.unwrap_or(paths.ca_cert.clone());
             let ca_key_path = ca_key.unwrap_or(paths.ca_key.clone());
@@ -1665,6 +1825,7 @@ async fn run_cli(
         Commands::McpWrap {
             server_id,
             lease_token,
+            lease_token_file,
             exfil_mode,
             lease_failure_mode,
             http_proxy,
@@ -1672,6 +1833,7 @@ async fn run_cli(
             pass_env,
             command,
         } => {
+            let lease_token = resolve_lease_token(lease_token, lease_token_file)?;
             let cmd = command[0].clone();
             let args = command[1..].to_vec();
             let proxy_env = http_proxy
@@ -1706,10 +1868,12 @@ async fn run_cli(
             server_id,
             upstream,
             lease_token,
+            lease_token_file,
             exfil_mode,
             lease_failure_mode,
             proxy_auth_token,
         } => {
+            let lease_token = resolve_lease_token(lease_token, lease_token_file)?;
             let listener = TcpListener::bind(&listen).await.map_err(|e| {
                 CliError::network(format!("Could not bind MCP HTTP proxy on '{listen}': {e}"))
             })?;
@@ -1814,7 +1978,8 @@ async fn run_cli(
         | Commands::Init { .. }
         | Commands::Vaultd { .. }
         | Commands::Trust { .. }
-        | Commands::McpInstall { .. } => unreachable!(),
+        | Commands::McpInstall { .. }
+        | Commands::McpUninstall { .. } => unreachable!(),
     }
 
     Ok(())

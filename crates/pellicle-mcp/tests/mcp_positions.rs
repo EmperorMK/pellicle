@@ -99,3 +99,78 @@ async fn mcp_argument_slots_and_encoded_scrub() {
 fn hex_encode(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+#[tokio::test]
+async fn non_json_stdout_dropped_and_stderr_scrubbed() {
+    use pellicle_core::{AuthorizedSwap, ScrubCache};
+    use pellicle_mcp::{bridge_stdio_streams, scrub_child_stderr};
+    use std::sync::Mutex;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let vault = Arc::new(LocalVault::in_memory());
+    let (agent_write, interceptor_agent_read) = tokio::io::duplex(8192);
+    let (interceptor_agent_write, agent_read) = tokio::io::duplex(8192);
+    let (interceptor_srv_write, _srv_read) = tokio::io::duplex(8192);
+    let (mut srv_write, interceptor_srv_read) = tokio::io::duplex(8192);
+    let vault_dyn: Arc<dyn VaultBackend> = vault;
+    tokio::spawn(async move {
+        let _ = bridge_stdio_streams(
+            vault_dyn,
+            McpInterceptorConfig {
+                server_id: "s".into(),
+                ..Default::default()
+            },
+            BufReader::new(interceptor_agent_read),
+            interceptor_agent_write,
+            BufReader::new(interceptor_srv_read),
+            interceptor_srv_write,
+        )
+        .await;
+    });
+    drop(agent_write);
+    // Server prints a banner with a credential, then valid JSON-RPC.
+    srv_write
+        .write_all(b"starting with key sk-banner-secret\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+        .await
+        .unwrap();
+    srv_write.flush().await.unwrap();
+    let mut agent_lines = BufReader::new(agent_read).lines();
+    let first = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        agent_lines.next_line(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert!(
+        first.contains("\"result\""),
+        "non-JSON banner must be dropped, got: {first}"
+    );
+    assert!(!first.contains("sk-banner-secret"));
+
+    // Child stderr scrubbing against the shared cache.
+    let cache = Arc::new(Mutex::new(ScrubCache::default()));
+    cache.lock().unwrap().record(&[AuthorizedSwap::new(
+        "github".into(),
+        "pl_ph_github_deadbeef".into(),
+        zeroize::Zeroizing::new("ghp_real_mcp_secret".into()),
+    )]);
+    let (mut stderr_write, stderr_read) = tokio::io::duplex(8192);
+    let (out_write, out_read) = tokio::io::duplex(8192);
+    let task = tokio::spawn(scrub_child_stderr(
+        BufReader::new(stderr_read),
+        cache,
+        out_write,
+    ));
+    stderr_write
+        .write_all(b"auth failed for ghp_real_mcp_secret, retrying\n")
+        .await
+        .unwrap();
+    drop(stderr_write);
+    task.await.unwrap();
+    let mut out_lines = BufReader::new(out_read).lines();
+    let line = out_lines.next_line().await.unwrap().unwrap();
+    assert!(!line.contains("ghp_real_mcp_secret"), "{line}");
+    assert!(line.contains("pl_ph_github_deadbeef"), "{line}");
+}

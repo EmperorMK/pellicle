@@ -13,7 +13,7 @@ pub mod tls;
 
 pub use local_isolation::{
     ensure_private_dir, ensure_private_parent, is_sensitive_env_name, same_directory,
-    sanitize_child_env, sanitize_child_env_from, write_private_file,
+    sanitize_child_env, sanitize_child_env_from, write_file_atomic, write_private_file,
     write_private_file_exclusive, CHILD_ENV_ALLOWLIST, CHILD_ENV_HARD_DENY,
 };
 

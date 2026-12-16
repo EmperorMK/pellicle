@@ -78,6 +78,8 @@ Inside the worker container (which you must isolate yourself, for example with a
 
 ## MCP Interception
 
+Install into MCP host configs (Claude Desktop, Claude Code, Cursor, VS Code, Windsurf, Codex) with `pellicle mcp-install`: it lists every host and server it would patch and asks for confirmation first (`--dry-run` previews, `--yes` confirms in scripts). Real keys found in host config env entries are replaced with placeholders when the secret is registered, and removed otherwise. The lease token is never baked into a host config: it is written to a `0600` token file (`~/.config/pellicle/mcp-lease-token` by default) and configs only reference the path via `PELLICLE_LEASE_TOKEN_FILE`. Writes are atomic with `0600` backups. `pellicle mcp-uninstall` unwraps the servers again (placeholder env entries stay, since scrubbed real keys cannot be restored from the config). MCP child stderr is captured and scrubbed before it reaches your terminal, and non-JSON stdout from an MCP server is dropped instead of forwarded.
+
 Wrap any stdio MCP server:
 
 ```bash
@@ -209,6 +211,11 @@ egress shaping.
   genuinely takes its credential in the query string, re-register
   with `--allow-query-swap` (likewise `--allow-path-swap`,
   `--allow-body-swap`, `--allow-argument-swap`).
+- **MCP host configs**: `mcp-install` no longer writes the lease
+  token into host configs. Existing configs with a plaintext
+  `PELLICLE_LEASE_TOKEN` env entry have it removed on the next
+  install run, replaced by a `PELLICLE_LEASE_TOKEN_FILE` reference.
+  Rotate any lease token that was previously baked into a config.
 - **Host header**: clients that send no `Host` header, duplicate
   `Host` headers, or a `CONNECT` without a matching `Host` are now
   rejected. Standard HTTP clients already send exactly one.

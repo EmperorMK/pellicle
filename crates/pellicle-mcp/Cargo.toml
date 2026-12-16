@@ -26,3 +26,4 @@ zeroize.workspace = true
 
 [dev-dependencies]
 pellicle-vault = { path = "../pellicle-vault" }
+zeroize.workspace = true

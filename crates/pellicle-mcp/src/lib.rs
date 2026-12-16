@@ -346,7 +346,37 @@ pub async fn bridge_stdio_streams<R1, W1, R2, W2>(
     agent_in: R1,
     agent_out: W1,
     srv_out: R2,
+    srv_in: W2,
+) -> Result<()>
+where
+    R1: AsyncBufRead + Unpin + Send + 'static,
+    W1: AsyncWrite + Unpin + Send + 'static,
+    R2: AsyncBufRead + Unpin + Send + 'static,
+    W2: AsyncWrite + Unpin + Send + 'static,
+{
+    bridge_stdio_streams_with_cache(
+        vault,
+        cfg,
+        agent_in,
+        agent_out,
+        srv_out,
+        srv_in,
+        Arc::new(std::sync::Mutex::new(ScrubCache::default())),
+    )
+    .await
+}
+
+/// Same bridge, with a caller supplied scrub cache so child stderr
+/// (captured separately) is scrubbed against the same recently
+/// swapped secrets as protocol responses.
+pub async fn bridge_stdio_streams_with_cache<R1, W1, R2, W2>(
+    vault: Arc<dyn VaultBackend>,
+    cfg: McpInterceptorConfig,
+    agent_in: R1,
+    agent_out: W1,
+    srv_out: R2,
     mut srv_in: W2,
+    recent_swaps: Arc<std::sync::Mutex<ScrubCache>>,
 ) -> Result<()>
 where
     R1: AsyncBufRead + Unpin + Send + 'static,
@@ -357,8 +387,6 @@ where
     let agent_out = Arc::new(Mutex::new(agent_out));
     let pending_swaps: Arc<Mutex<HashMap<String, Vec<AuthorizedSwap>>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    let recent_swaps: Arc<std::sync::Mutex<ScrubCache>> =
-        Arc::new(std::sync::Mutex::new(ScrubCache::default()));
 
     let vault_c2s = vault.clone();
     let cfg_c2s = cfg.clone();
@@ -424,10 +452,14 @@ where
             let parsed: Value = match serde_json::from_str(trimmed) {
                 Ok(v) => v,
                 Err(_) => {
-                    let mut out = agent_out.lock().await;
-                    let _ = out.write_all(trimmed.as_bytes()).await;
-                    let _ = out.write_all(b"\n").await;
-                    let _ = out.flush().await;
+                    // Non-JSON on MCP stdio stdout is a protocol
+                    // violation and a classic leak channel (banners,
+                    // debug prints, echoed credentials). Drop it; log
+                    // only the byte count, never the content.
+                    warn!(
+                        "dropping {} bytes of non-JSON MCP server stdout",
+                        trimmed.len()
+                    );
                     continue;
                 }
             };
@@ -462,6 +494,27 @@ where
     Ok(())
 }
 
+/// Copies MCP child stderr to `out`, scrubbing recently swapped
+/// secrets from every line. Child stderr is captured, never
+/// inherited: a server that logs its credential must not leak it to
+/// the operator terminal or log files.
+pub async fn scrub_child_stderr<R, W>(
+    reader: R,
+    scrub_cache: Arc<std::sync::Mutex<ScrubCache>>,
+    mut out: W,
+) where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut lines = reader.lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let (scrubbed, _) = scrub_cache.lock().unwrap().scrub(line.as_bytes());
+        let _ = out.write_all(&scrubbed).await;
+        let _ = out.write_all(b"\n").await;
+        let _ = out.flush().await;
+    }
+}
+
 pub async fn run_stdio_mcp_wrapper(
     vault: Arc<dyn VaultBackend>,
     cfg: McpInterceptorConfig,
@@ -481,7 +534,19 @@ pub async fn run_stdio_mcp_wrapper(
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::piped());
+    // Placeholder env vars pass through to the child: a host config
+    // env entry like GITHUB_TOKEN=pl_ph_... is exactly what the
+    // server should see, and the interceptor swaps it on the wire.
+    // Only values that are placeholders pass; a real credential in
+    // the parent env under the same name does not.
+    for (name, value) in std::env::vars() {
+        if value.starts_with(pellicle_core::PLACEHOLDER_PREFIX)
+            && !name.starts_with("PELLICLE_")
+        {
+            cmd.env(name, value);
+        }
+    }
     if let Some((proxy_url, ca_cert_path)) = proxy_env {
         cmd.env("HTTP_PROXY", proxy_url)
             .env("HTTPS_PROXY", proxy_url)
@@ -498,13 +563,38 @@ pub async fn run_stdio_mcp_wrapper(
         .with_context(|| format!("failed spawning MCP server '{command}'"))?;
     let child_stdin = child.stdin.take().context("missing child stdin")?;
     let child_stdout = child.stdout.take().context("missing child stdout")?;
+    let child_stderr = child.stderr.take().context("missing child stderr")?;
+
+    let scrub_cache = Arc::new(std::sync::Mutex::new(ScrubCache::default()));
+    // Capture child stderr and scrub it against recently swapped
+    // secrets before it reaches the operator terminal or logs. A
+    // server that logs its credential must not leak it there.
+    let stderr_cache = scrub_cache.clone();
+    let stderr_task = tokio::spawn(async move {
+        scrub_child_stderr(
+            TokioBufReader::new(child_stderr),
+            stderr_cache,
+            tokio::io::stderr(),
+        )
+        .await;
+    });
 
     let agent_in = TokioBufReader::new(tokio::io::stdin());
     let agent_out = tokio::io::stdout();
     let srv_out = TokioBufReader::new(child_stdout);
 
-    bridge_stdio_streams(vault, cfg, agent_in, agent_out, srv_out, child_stdin).await?;
+    bridge_stdio_streams_with_cache(
+        vault,
+        cfg,
+        agent_in,
+        agent_out,
+        srv_out,
+        child_stdin,
+        scrub_cache,
+    )
+    .await?;
     let status = child.wait().await?;
+    let _ = stderr_task.await;
     Ok(status.code().unwrap_or(1))
 }
 
