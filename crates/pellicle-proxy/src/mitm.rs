@@ -1,24 +1,26 @@
 use crate::ca::CertificateAuthority;
 use anyhow::Result;
 use bytes::Bytes;
+use http::header::{CONTENT_LENGTH, HOST, PROXY_AUTHORIZATION, TRANSFER_ENCODING};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use pellicle_core::limits;
 use pellicle_core::{
-    apply_swaps_to_body, apply_swaps_to_bytes, find_placeholders_in_bytes, install_pq_provider,
-    normalize_host, normalize_path, now_unix_secs, parse_authority_host_port,
-    scrub_secrets_in_bytes, AuditEvent,
+    apply_swaps_to_body, apply_swaps_to_bytes, check_header_limits, connection_header_tokens,
+    find_placeholders_in_bytes, header_must_strip, install_pq_provider, normalize_host,
+    normalize_path, now_unix_secs, parse_authority_host_port, scrub_secrets_in_bytes, AuditEvent,
     AuditEventKind, AuthorizedSwap, DenialReason, ExfilMode, LeaseFailureMode, ResolveRequest,
     ScrubCache, TargetContext, VaultBackend,
 };
-use http::header::{CONTENT_LENGTH, HOST, PROXY_AUTHORIZATION, TRANSFER_ENCODING};
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use std::io::BufReader;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{error, info, warn};
 use zeroize::Zeroizing;
@@ -215,9 +217,7 @@ fn check_client_auth(
     config: &ProxyConfig,
     peer: SocketAddr,
 ) -> Result<(), Response<Full<Bytes>>> {
-    if !config.allowed_client_ips.is_empty()
-        && !config.allowed_client_ips.contains(&peer.ip())
-    {
+    if !config.allowed_client_ips.is_empty() && !config.allowed_client_ips.contains(&peer.ip()) {
         return Err(text_response(
             StatusCode::FORBIDDEN,
             "Pellicle: client source address is not allowed",
@@ -268,7 +268,6 @@ fn check_client_auth(
     Ok(())
 }
 
-
 struct ProxyState {
     vault: Arc<dyn VaultBackend>,
     ca: Arc<CertificateAuthority>,
@@ -296,6 +295,28 @@ fn build_upstream_tls_connector(custom_ca_pem: Option<&[u8]>) -> Result<TlsConne
     Ok(TlsConnector::from(Arc::new(cfg)))
 }
 
+/// HTTP/1 server builder with header count, buffer, and header read
+/// (idle) timeout limits applied to every listener in this crate.
+fn limited_server_builder() -> hyper::server::conn::http1::Builder {
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .preserve_header_case(true)
+        .title_case_headers(true)
+        .max_headers(limits::MAX_HEADER_COUNT)
+        .max_buf_size(limits::MAX_HEADERS_BUFFER_BYTES)
+        .timer(TokioTimer::new())
+        .header_read_timeout(limits::HEADER_READ_TIMEOUT);
+    builder
+}
+
+fn limited_client_builder() -> hyper::client::conn::http1::Builder {
+    let mut builder = hyper::client::conn::http1::Builder::new();
+    builder
+        .max_headers(limits::MAX_HEADER_COUNT)
+        .max_buf_size(limits::MAX_HEADERS_BUFFER_BYTES);
+    builder
+}
+
 pub async fn start_mitm_proxy(
     listener: TcpListener,
     vault: Arc<dyn VaultBackend>,
@@ -315,6 +336,7 @@ pub async fn start_mitm_proxy(
         scrub_cache: Mutex::new(ScrubCache::default()),
     });
 
+    let connections = Arc::new(Semaphore::new(limits::MAX_PROXY_CONNECTIONS));
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(conn) => conn,
@@ -323,13 +345,18 @@ pub async fn start_mitm_proxy(
                 continue;
             }
         };
+        // Bounded connection count: excess connections are dropped
+        // immediately rather than queued into unbounded tasks.
+        let Ok(permit) = connections.clone().try_acquire_owned() else {
+            warn!("proxy connection limit reached; dropping connection from {peer}");
+            continue;
+        };
         let state = state.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let io = TokioIo::new(stream);
             let svc = service_fn(move |req| handle_outer_request(req, peer, state.clone()));
-            if let Err(e) = hyper::server::conn::http1::Builder::new()
-                .preserve_header_case(true)
-                .title_case_headers(true)
+            if let Err(e) = limited_server_builder()
                 .serve_connection(io, svc)
                 .with_upgrades()
                 .await
@@ -363,6 +390,7 @@ pub async fn start_transparent_proxy(
         scrub_cache: Mutex::new(ScrubCache::default()),
     });
 
+    let connections = Arc::new(Semaphore::new(limits::MAX_PROXY_CONNECTIONS));
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(conn) => conn,
@@ -371,8 +399,13 @@ pub async fn start_transparent_proxy(
                 continue;
             }
         };
+        let Ok(permit) = connections.clone().try_acquire_owned() else {
+            warn!("transparent proxy connection limit reached; dropping {peer}");
+            continue;
+        };
         let state = state.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(e) = handle_transparent(stream, peer, state).await {
                 warn!("transparent connection from {peer} failed: {e}");
             }
@@ -473,7 +506,11 @@ async fn handle_transparent(
         return Ok(());
     };
     let mut peek_buf = [0u8; 8192];
-    let n = stream.peek(&mut peek_buf).await?;
+    let n =
+        match tokio::time::timeout(limits::HEADER_READ_TIMEOUT, stream.peek(&mut peek_buf)).await {
+            Ok(result) => result?,
+            Err(_) => return Ok(()),
+        };
     if n == 0 {
         return Ok(());
     }
@@ -484,20 +521,19 @@ async fn handle_transparent(
         };
         let leaf_cfg = state.ca.server_config_for_host(&host)?;
         let acceptor = TlsAcceptor::from(leaf_cfg);
-        let tls_stream = acceptor.accept(stream).await?;
+        let tls_stream =
+            tokio::time::timeout(limits::CONNECT_TIMEOUT, acceptor.accept(stream)).await??;
         let port = dest.port();
         let svc = service_fn(move |inner_req| {
             handle_inner_https_request(inner_req, host.clone(), port, state.clone())
         });
-        hyper::server::conn::http1::Builder::new()
-            .preserve_header_case(true)
+        limited_server_builder()
             .serve_connection(TokioIo::new(tls_stream), svc)
             .await?;
     } else {
         let port = dest.port();
         let svc = service_fn(move |req| handle_transparent_plain(req, port, state.clone()));
-        hyper::server::conn::http1::Builder::new()
-            .preserve_header_case(true)
+        limited_server_builder()
             .serve_connection(TokioIo::new(stream), svc)
             .await?;
     }
@@ -528,9 +564,7 @@ async fn handle_transparent_plain(
 /// upstream routes on the other), and a non-UTF8 Host cannot be
 /// canonicalized, so both are rejected outright. Returns the raw
 /// value for the caller to parse against its destination.
-fn single_host_header(
-    headers: &HeaderMap,
-) -> Result<Option<String>, Response<Full<Bytes>>> {
+fn single_host_header(headers: &HeaderMap) -> Result<Option<String>, Response<Full<Bytes>>> {
     let mut values = headers.get_all(HOST).iter();
     let Some(first) = values.next() else {
         return Ok(None);
@@ -550,9 +584,7 @@ fn single_host_header(
     }
 }
 
-fn require_single_host(
-    headers: &HeaderMap,
-) -> Result<String, Response<Full<Bytes>>> {
+fn require_single_host(headers: &HeaderMap) -> Result<String, Response<Full<Bytes>>> {
     match single_host_header(headers)? {
         Some(v) => Ok(v),
         None => Err(text_response(
@@ -618,7 +650,17 @@ async fn handle_outer_request(
             match upgraded.await {
                 Ok(client_stream) => {
                     let acceptor = TlsAcceptor::from(leaf_cfg);
-                    match acceptor.accept(TokioIo::new(client_stream)).await {
+                    match tokio::time::timeout(
+                        limits::CONNECT_TIMEOUT,
+                        acceptor.accept(TokioIo::new(client_stream)),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "client TLS handshake timed out",
+                        ))
+                    }) {
                         Ok(tls_stream) => {
                             let host = connect_host.clone();
                             let svc = service_fn(move |inner_req| {
@@ -629,8 +671,7 @@ async fn handle_outer_request(
                                     state_clone.clone(),
                                 )
                             });
-                            if let Err(e) = hyper::server::conn::http1::Builder::new()
-                                .preserve_header_case(true)
+                            if let Err(e) = limited_server_builder()
                                 .serve_connection(TokioIo::new(tls_stream), svc)
                                 .await
                             {
@@ -692,7 +733,10 @@ async fn handle_outer_request(
                 ));
             }
         } else {
-            return Ok(text_response(StatusCode::BAD_REQUEST, "invalid Host header"));
+            return Ok(text_response(
+                StatusCode::BAD_REQUEST,
+                "invalid Host header",
+            ));
         }
     }
 
@@ -708,8 +752,7 @@ async fn handle_inner_https_request(
     // Anti-domain-fronting: inner Host header & URI authority must strictly match CONNECT host
     if let Some(uri_auth) = req.uri().authority() {
         match parse_authority_host_port(uri_auth.as_str(), connect_port) {
-            Some((uh, up))
-                if uh == normalize_host(&connect_host) && up == connect_port => {}
+            Some((uh, up)) if uh == normalize_host(&connect_host) && up == connect_port => {}
             _ => {
                 let _ = state
                     .vault
@@ -825,15 +868,52 @@ async fn forward_and_swap(
         Some(q) => format!("{normalized_path}?{q}"),
         None => normalized_path.clone(),
     };
-    let lease_token = extract_lease_token(req.headers(), state.config.default_lease_token.as_deref());
+    let lease_token =
+        extract_lease_token(req.headers(), state.config.default_lease_token.as_deref());
 
     let orig_headers = req.headers().clone();
-    let body_bytes = match req.into_body().collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(e) => {
+    if let Err(e) = check_header_limits(
+        orig_headers
+            .iter()
+            .map(|(name, val)| (name.as_str(), val.as_bytes())),
+    ) {
+        return text_response(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE, e);
+    }
+    if let Some(len) = orig_headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        if len > limits::MAX_PROXY_BODY_BYTES {
             return text_response(
-                StatusCode::BAD_REQUEST,
-                format!("failed reading request body: {e}"),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "Pellicle: request body exceeds {} byte buffered limit",
+                    limits::MAX_PROXY_BODY_BYTES
+                ),
+            );
+        }
+    }
+    let body_bytes = match tokio::time::timeout(
+        limits::CLIENT_BODY_TIMEOUT,
+        Limited::new(req.into_body(), limits::MAX_PROXY_BODY_BYTES).collect(),
+    )
+    .await
+    {
+        Ok(Ok(collected)) => collected.to_bytes(),
+        Ok(Err(_)) => {
+            return text_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "Pellicle: request body exceeds {} byte buffered limit or could not be read",
+                    limits::MAX_PROXY_BODY_BYTES
+                ),
+            )
+        }
+        Err(_) => {
+            return text_response(
+                StatusCode::REQUEST_TIMEOUT,
+                "Pellicle: timed out reading request body",
             )
         }
     };
@@ -959,24 +1039,26 @@ async fn forward_and_swap(
     let uri: Uri = match swapped_path_str.parse() {
         Ok(u) => u,
         Err(e) => {
-            return text_response(
-                StatusCode::BAD_REQUEST,
-                format!("invalid swapped URI: {e}"),
-            )
+            return text_response(StatusCode::BAD_REQUEST, format!("invalid swapped URI: {e}"))
         }
     };
 
     let (swapped_body, _) = apply_swaps_to_body(&body_bytes, &active_swaps);
     let mut out_headers = HeaderMap::new();
+    let req_connection_tokens: Vec<String> = orig_headers
+        .get_all("connection")
+        .iter()
+        .flat_map(|v| connection_header_tokens(v.as_bytes()))
+        .collect();
     for (name, val) in orig_headers.iter() {
-        // Always strip proxy/lease control headers and hop-by-hop framing headers we recompute
+        // Always strip proxy/lease control headers, hop-by-hop
+        // headers (including any named by Connection), and framing
+        // headers we recompute.
         if name == LEASE_HEADER
             || name == HOST
-            || name == PROXY_AUTHORIZATION
-            || name.as_str().eq_ignore_ascii_case("proxy-connection")
             || name.as_str().eq_ignore_ascii_case("accept-encoding")
             || name == CONTENT_LENGTH
-            || name == TRANSFER_ENCODING
+            || header_must_strip(name.as_str(), &req_connection_tokens)
         {
             // Accept-Encoding is stripped and replaced with identity
             // below: a compressed response body cannot be scrubbed,
@@ -997,10 +1079,7 @@ async fn forward_and_swap(
         }
     }
 
-    out_headers.insert(
-        "accept-encoding",
-        HeaderValue::from_static("identity"),
-    );
+    out_headers.insert("accept-encoding", HeaderValue::from_static("identity"));
     // The forwarded Host is always derived from the validated
     // destination, never copied from the client: what the pin and
     // fronting checks validated is what the upstream routes on.
@@ -1042,16 +1121,25 @@ async fn forward_and_swap(
     // every answer, and connect to a validated IP directly. Connecting
     // by hostname after checking would reopen a DNS rebinding window
     // between the check and the connect.
-    let resolved: Vec<SocketAddr> =
-        match tokio::net::lookup_host((dest_host.as_str(), dest_port)).await {
-            Ok(addrs) => addrs.collect(),
-            Err(e) => {
-                return text_response(
-                    StatusCode::BAD_GATEWAY,
-                    format!("upstream DNS resolution for {dest_host} failed: {e}"),
-                )
-            }
-        };
+    let resolved: Vec<SocketAddr> = match tokio::time::timeout(
+        limits::DNS_TIMEOUT,
+        tokio::net::lookup_host((dest_host.as_str(), dest_port)),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "DNS resolution timed out",
+        ))
+    }) {
+        Ok(addrs) => addrs.collect(),
+        Err(e) => {
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                format!("upstream DNS resolution for {dest_host} failed: {e}"),
+            )
+        }
+    };
     if resolved.is_empty() {
         return text_response(
             StatusCode::BAD_GATEWAY,
@@ -1078,7 +1166,14 @@ async fn forward_and_swap(
     let mut tcp = None;
     let mut last_err = None;
     for addr in &resolved {
-        match TcpStream::connect(addr).await {
+        match tokio::time::timeout(limits::CONNECT_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .unwrap_or_else(|_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "upstream connect timed out",
+                ))
+            }) {
             Ok(stream) => {
                 tcp = Some(stream);
                 break;
@@ -1111,7 +1206,17 @@ async fn forward_and_swap(
                 )
             }
         };
-        let tls_stream = match state.tls_connector.connect(sni, tcp).await {
+        let tls_stream = match tokio::time::timeout(
+            limits::CONNECT_TIMEOUT,
+            state.tls_connector.connect(sni, tcp),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "upstream TLS handshake timed out",
+            ))
+        }) {
             Ok(s) => s,
             Err(e) => {
                 return text_response(
@@ -1121,49 +1226,77 @@ async fn forward_and_swap(
             }
         };
         let io = TokioIo::new(tls_stream);
-        let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
-            Ok(c) => c,
-            Err(e) => {
+        let (mut sender, conn) = match tokio::time::timeout(
+            limits::CONNECT_TIMEOUT,
+            limited_client_builder().handshake(io),
+        )
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
                 return text_response(
                     StatusCode::BAD_GATEWAY,
                     format!("upstream HTTP handshake failed: {e}"),
                 )
             }
+            Err(_) => {
+                return text_response(StatusCode::BAD_GATEWAY, "upstream HTTP handshake timed out")
+            }
         };
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        match sender.send_request(out_req).await {
-            Ok(r) => r,
-            Err(e) => {
+        match tokio::time::timeout(
+            limits::UPSTREAM_HEADER_TIMEOUT,
+            sender.send_request(out_req),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
                 return text_response(
                     StatusCode::BAD_GATEWAY,
                     format!("upstream request failed: {e}"),
                 )
             }
+            Err(_) => return text_response(StatusCode::BAD_GATEWAY, "upstream response timed out"),
         }
     } else {
         let io = TokioIo::new(tcp);
-        let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
-            Ok(c) => c,
-            Err(e) => {
+        let (mut sender, conn) = match tokio::time::timeout(
+            limits::CONNECT_TIMEOUT,
+            limited_client_builder().handshake(io),
+        )
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
                 return text_response(
                     StatusCode::BAD_GATEWAY,
                     format!("upstream HTTP handshake failed: {e}"),
                 )
             }
+            Err(_) => {
+                return text_response(StatusCode::BAD_GATEWAY, "upstream HTTP handshake timed out")
+            }
         };
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        match sender.send_request(out_req).await {
-            Ok(r) => r,
-            Err(e) => {
+        match tokio::time::timeout(
+            limits::UPSTREAM_HEADER_TIMEOUT,
+            sender.send_request(out_req),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
                 return text_response(
                     StatusCode::BAD_GATEWAY,
                     format!("upstream request failed: {e}"),
                 )
             }
+            Err(_) => return text_response(StatusCode::BAD_GATEWAY, "upstream response timed out"),
         }
     };
 
@@ -1195,20 +1328,55 @@ async fn forward_and_swap(
             }
         }
     }
-    let resp_bytes = match upstream_resp.into_body().collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(e) => {
+    if let Err(e) = check_header_limits(
+        resp_headers
+            .iter()
+            .map(|(name, val)| (name.as_str(), val.as_bytes())),
+    ) {
+        return text_response(
+            StatusCode::BAD_GATEWAY,
+            format!("Pellicle: upstream response {e}"),
+        );
+    }
+    let is_sse = resp_headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false);
+    let resp_bytes = match tokio::time::timeout(
+        limits::UPSTREAM_BODY_TIMEOUT,
+        Limited::new(upstream_resp.into_body(), limits::MAX_PROXY_BODY_BYTES).collect(),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b.to_bytes(),
+        Ok(Err(_)) => {
             return text_response(
                 StatusCode::BAD_GATEWAY,
-                format!("failed reading upstream response: {e}"),
+                format!(
+                    "Pellicle: upstream {} exceeds {} byte buffered limit; refusing to forward it unscrubbed",
+                    if is_sse { "SSE/streaming response" } else { "response" },
+                    limits::MAX_PROXY_BODY_BYTES
+                ),
+            )
+        }
+        Err(_) => {
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "Pellicle: timed out reading upstream response (streaming/SSE responses are buffered and must complete within the upstream body timeout)",
             )
         }
     };
 
     let (scrubbed_body, mut scrub_hits) = scrub_secrets_in_bytes(&resp_bytes, &scrub_swaps);
     let mut final_headers = HeaderMap::new();
+    let resp_connection_tokens: Vec<String> = resp_headers
+        .get_all("connection")
+        .iter()
+        .flat_map(|v| connection_header_tokens(v.as_bytes()))
+        .collect();
     for (name, val) in resp_headers.iter() {
-        if name == CONTENT_LENGTH || name == TRANSFER_ENCODING {
+        if name == CONTENT_LENGTH || header_must_strip(name.as_str(), &resp_connection_tokens) {
             continue;
         }
         let (scrubbed_hdr, hdr_hits) = scrub_secrets_in_bytes(val.as_bytes(), &scrub_swaps);
@@ -1337,7 +1505,12 @@ mod tests {
             let addr: std::net::IpAddr = ip.parse().unwrap();
             assert!(is_private_or_reserved_ip(addr), "{ip} should be denied");
         }
-        for ip in ["8.8.8.8", "1.1.1.1", "93.184.216.34", "2606:4700:4700::1111"] {
+        for ip in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+        ] {
             let addr: std::net::IpAddr = ip.parse().unwrap();
             assert!(!is_private_or_reserved_ip(addr), "{ip} should be allowed");
         }
@@ -1419,5 +1592,4 @@ mod tests {
         let allowed_peer: SocketAddr = "10.0.0.2:1234".parse().unwrap();
         assert!(check_client_auth(&HeaderMap::new(), &bound, allowed_peer).is_ok());
     }
-
 }

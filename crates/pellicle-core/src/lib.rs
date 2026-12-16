@@ -32,6 +32,114 @@ mod zeroizing_serde {
 pub const PLACEHOLDER_PREFIX: &str = "pl_ph_";
 pub const LEASE_TOKEN_PREFIX: &str = "pl_lease_";
 
+/// Resource limits shared by every network and IPC surface. Bodies are
+/// buffered so credentials can be swapped and responses scrubbed, so
+/// every buffer has a hard cap and exceeding it is a clear error,
+/// never unbounded growth. Streaming and SSE responses are buffered
+/// up to the same cap; a stream that outgrows it, or outlives the
+/// upstream body timeout, is refused with 502 rather than forwarded
+/// unscrubbed. See README "Limits and streaming".
+pub mod limits {
+    use std::time::Duration;
+    pub const MAX_PROXY_BODY_BYTES: usize = 32 * 1024 * 1024;
+    pub const MAX_MCP_BODY_BYTES: usize = 16 * 1024 * 1024;
+    pub const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
+    pub const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
+    pub const MAX_VAULT_BODY_BYTES: usize = 1024 * 1024;
+    pub const MAX_VAULT_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+    pub const MAX_HEADER_COUNT: usize = 100;
+    pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+    pub const MAX_HEADERS_BUFFER_BYTES: usize = 128 * 1024;
+    pub const MAX_PROXY_CONNECTIONS: usize = 128;
+    pub const MAX_MCP_HTTP_CONNECTIONS: usize = 64;
+    pub const MAX_VAULTD_CONNECTIONS: usize = 128;
+    pub const MAX_PLACEHOLDERS_PER_REQUEST: usize = 64;
+    pub const MAX_PENDING_MCP_SWAPS: usize = 1024;
+    pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+    pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+    pub const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+    pub const UPSTREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+    pub const UPSTREAM_BODY_TIMEOUT: Duration = Duration::from_secs(120);
+    pub const CLIENT_BODY_TIMEOUT: Duration = Duration::from_secs(60);
+    pub const VAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+}
+
+/// Truncates `value` to at most `max` bytes on a char boundary.
+pub fn cap_string(value: &mut String, max: usize) {
+    if value.len() > max {
+        let mut end = max;
+        while end > 0 && !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        value.truncate(end);
+    }
+}
+
+/// Header names that are hop-by-hop and must never be forwarded by a
+/// proxy in either direction (RFC 9110 section 7.6.1), plus the
+/// Pellicle control headers.
+pub fn is_hop_by_hop_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+            | "proxy-authorization"
+            | "proxy-authenticate"
+    )
+}
+
+/// Parses a `Connection` header value into the header names it marks
+/// as hop-by-hop for this message. Those names must also be stripped.
+pub fn connection_header_tokens(value: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(value)
+        .split(',')
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty() && t.len() <= 128)
+        .take(32)
+        .collect()
+}
+
+/// True when `name` must be stripped: a fixed hop-by-hop name, or one
+/// named by the message's own `Connection` header tokens.
+pub fn header_must_strip(name: &str, connection_tokens: &[String]) -> bool {
+    is_hop_by_hop_header(name)
+        || connection_tokens
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(name))
+}
+
+/// Validates header count and total size for a message. Returns an
+/// error string naming the exceeded limit.
+pub fn check_header_limits<'a>(
+    headers: impl Iterator<Item = (&'a str, &'a [u8])>,
+) -> Result<(), String> {
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for (name, value) in headers {
+        count += 1;
+        bytes = bytes.saturating_add(name.len() + value.len() + 4);
+        if count > limits::MAX_HEADER_COUNT {
+            return Err(format!(
+                "too many headers (limit {})",
+                limits::MAX_HEADER_COUNT
+            ));
+        }
+        if bytes > limits::MAX_HEADER_BYTES {
+            return Err(format!(
+                "headers too large (limit {} bytes)",
+                limits::MAX_HEADER_BYTES
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -53,7 +161,12 @@ pub fn generate_placeholder(secret_id: &str) -> String {
         .collect();
     let mut random = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut random);
-    format!("{}{}_{}", PLACEHOLDER_PREFIX, sanitized, hex::encode(random))
+    format!(
+        "{}{}_{}",
+        PLACEHOLDER_PREFIX,
+        sanitized,
+        hex::encode(random)
+    )
 }
 
 pub fn generate_lease_token() -> String {
@@ -110,9 +223,7 @@ pub fn canonicalize_host(raw: &str) -> Option<String> {
             || label.len() > 63
             || label.starts_with('-')
             || label.ends_with('-')
-            || !label
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
         {
             return None;
         }
@@ -142,8 +253,15 @@ pub fn normalize_path(raw: &str) -> Option<String> {
                     // Decode dots, slashes, backslashes, and
                     // unreserved characters so encoded forms cannot
                     // sneak past segment checks.
-                    b'.' | b'/' | b'\\' | b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-'
-                    | b'_' | b'~' => decoded.push(value),
+                    b'.'
+                    | b'/'
+                    | b'\\'
+                    | b'A'..=b'Z'
+                    | b'a'..=b'z'
+                    | b'0'..=b'9'
+                    | b'-'
+                    | b'_'
+                    | b'~' => decoded.push(value),
                     _ => {
                         decoded.extend_from_slice(format!("%{value:02X}").as_bytes());
                     }
@@ -322,7 +440,10 @@ impl HostPin {
     /// message naming the fix.
     pub fn validate_registration(&self) -> Result<(), String> {
         if canonicalize_host(&self.host).is_none() {
-            return Err(format!("pin host '{}' is not a valid host name or IP", self.host));
+            return Err(format!(
+                "pin host '{}' is not a valid host name or IP",
+                self.host
+            ));
         }
         if self.port.is_none() && !self.allow_any_port {
             return Err(format!(
@@ -780,6 +901,26 @@ pub struct AuditEvent {
     pub detail: String,
 }
 
+impl AuditEvent {
+    /// Byte-caps every string field. Audit events are built from
+    /// attacker-influenced input (hosts, paths, tool names, reasons),
+    /// so no field may grow the vault or log without bound.
+    pub fn cap_fields(&mut self) {
+        cap_string(&mut self.destination, 512);
+        cap_string(&mut self.detail, 1024);
+        for field in [&mut self.secret_id, &mut self.lease_id, &mut self.agent_id] {
+            if let Some(value) = field {
+                cap_string(value, 128);
+            }
+        }
+    }
+
+    pub fn capped(mut self) -> Self {
+        self.cap_fields();
+        self
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UndoResult {
     pub action: String,
@@ -890,10 +1031,16 @@ pub fn find_placeholders_in_bytes(data: &[u8]) -> Vec<String> {
             while end < data.len() && is_placeholder_byte(data[end]) {
                 end += 1;
             }
-            if end > start + prefix.len() {
+            // A placeholder token longer than any registered
+            // placeholder can never match; cap the scan so a crafted
+            // megabyte token is not copied around.
+            if end > start + prefix.len() && end - start <= 256 {
                 if let Ok(tok) = std::str::from_utf8(&data[start..end]) {
                     if seen.insert(tok.to_string()) {
                         found.push(tok.to_string());
+                        if found.len() >= limits::MAX_PLACEHOLDERS_PER_REQUEST {
+                            return found;
+                        }
                     }
                 }
             }
@@ -945,7 +1092,10 @@ pub fn apply_swaps_to_bytes(input: &[u8], swaps: &[AuthorizedSwap]) -> (Zeroizin
 /// credential slot where swapping is allowed by default.
 pub fn is_credential_slot_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    let normalized: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let normalized: String = lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
     const MARKERS: &[&str] = &[
         "authorization",
         "apikey",
@@ -1031,8 +1181,7 @@ pub fn apply_swaps_to_body(input: &[u8], swaps: &[AuthorizedSwap]) -> (Zeroizing
         .cloned()
         .collect();
     let (mut current, mut total) = apply_swaps_to_bytes(input, &unrestricted);
-    let restricted: Vec<&AuthorizedSwap> =
-        swaps.iter().filter(|s| !s.allow_body_swap).collect();
+    let restricted: Vec<&AuthorizedSwap> = swaps.iter().filter(|s| !s.allow_body_swap).collect();
     if restricted.is_empty() {
         return (current, total);
     }
@@ -1093,7 +1242,10 @@ fn placeholder_in_credential_slot(input: &[u8], pos: usize, ph: &[u8]) -> bool {
     }
     if let Some(eq) = before.iter().rposition(|&c| c == b'=') {
         let name = trim_ascii(&before[..eq]);
-        let name = name.rsplit(|&c| c == b'"' || c == b'\'' || c == b' ').next().unwrap_or(name);
+        let name = name
+            .rsplit(|&c| c == b'"' || c == b'\'' || c == b' ')
+            .next()
+            .unwrap_or(name);
         if let Ok(name) = std::str::from_utf8(name) {
             if is_credential_slot_name(name) {
                 return true;
@@ -1413,7 +1565,8 @@ impl ScrubCache {
         for swap in swaps {
             self.entries
                 .retain(|(existing, _)| existing.placeholder != swap.placeholder);
-            self.entries.push((swap.clone(), now.saturating_add(self.ttl_secs)));
+            self.entries
+                .push((swap.clone(), now.saturating_add(self.ttl_secs)));
         }
         while self.entries.len() > self.max_entries {
             self.entries.remove(0);
@@ -1497,12 +1650,43 @@ mod tests {
 
         let (swapped, count) = apply_swaps_to_bytes(wire_in, &[swap.clone()]);
         assert_eq!(count, 1);
-        assert_eq!(swapped.as_slice(), b"Authorization: Bearer sk-live-supersecret-123\r\n");
+        assert_eq!(
+            swapped.as_slice(),
+            b"Authorization: Bearer sk-live-supersecret-123\r\n"
+        );
 
         let upstream_echo = b"{\"echo\":\"sk-live-supersecret-123\"}";
         let (scrubbed, scrubbed_count) = scrub_secrets_in_bytes(upstream_echo, &[swap]);
         assert_eq!(scrubbed_count, 1);
         assert_eq!(scrubbed.as_slice(), b"{\"echo\":\"pl_ph_openai_deadbeef\"}");
+    }
+
+    #[test]
+    fn hop_by_hop_and_connection_named_headers_strip() {
+        let tokens = connection_header_tokens(b"keep-alive, X-Custom-Hop");
+        assert!(header_must_strip("Connection", &tokens));
+        assert!(header_must_strip("transfer-encoding", &tokens));
+        assert!(header_must_strip("x-custom-hop", &tokens));
+        assert!(!header_must_strip("authorization", &tokens));
+        assert!(check_header_limits((0..101).map(|_| ("x-a", b"v".as_slice()))).is_err());
+        assert!(check_header_limits([("x-a", vec![b'v'; 70_000].as_slice())].into_iter()).is_err());
+    }
+
+    #[test]
+    fn audit_event_fields_are_capped() {
+        let event = AuditEvent {
+            timestamp: 0,
+            kind: AuditEventKind::LeaseDenied,
+            secret_id: Some("s".repeat(500)),
+            lease_id: None,
+            agent_id: Some("a".repeat(500)),
+            destination: "d".repeat(5000),
+            detail: "x".repeat(5000),
+        }
+        .capped();
+        assert_eq!(event.secret_id.unwrap().len(), 128);
+        assert_eq!(event.destination.len(), 512);
+        assert_eq!(event.detail.len(), 1024);
     }
 
     #[test]
@@ -1526,7 +1710,10 @@ mod tests {
         assert_eq!(lease.check_active(200), Err(LeaseDenialReason::Expired));
 
         lease.uses = 2;
-        assert_eq!(lease.check_active(150), Err(LeaseDenialReason::MaxUsesExceeded));
+        assert_eq!(
+            lease.check_active(150),
+            Err(LeaseDenialReason::MaxUsesExceeded)
+        );
 
         lease.uses = 0;
         lease.revoked = true;
@@ -1612,8 +1799,10 @@ mod tests {
         // Opt-in swaps everywhere.
         let mut opted = swap.clone();
         opted.allow_body_swap = true;
-        let (out, count) =
-            apply_swaps_to_body(br#"{"note":"my key is pl_ph_openai_deadbeef ok"}"#, &[opted]);
+        let (out, count) = apply_swaps_to_body(
+            br#"{"note":"my key is pl_ph_openai_deadbeef ok"}"#,
+            &[opted],
+        );
         assert_eq!(count, 1);
         assert!(String::from_utf8_lossy(&out).contains("sk-live-secret"));
     }
@@ -1631,14 +1820,19 @@ mod tests {
         cache.record_at(&[c], 1001);
         let snap = cache.snapshot_at(1001);
         assert_eq!(snap.len(), 2);
-        assert!(!snap.iter().any(|s| s.placeholder == "pl_ph_openai_deadbeef"));
+        assert!(!snap
+            .iter()
+            .any(|s| s.placeholder == "pl_ph_openai_deadbeef"));
         // After the TTL everything is forgotten.
         assert!(cache.snapshot_at(2000).is_empty());
     }
 
     #[test]
     fn canonical_host_validation() {
-        assert_eq!(canonicalize_host("API.OpenAI.com.").as_deref(), Some("api.openai.com"));
+        assert_eq!(
+            canonicalize_host("API.OpenAI.com.").as_deref(),
+            Some("api.openai.com")
+        );
         assert_eq!(canonicalize_host("[::1]").as_deref(), Some("::1"));
         assert_eq!(canonicalize_host("127.0.0.1").as_deref(), Some("127.0.0.1"));
         for bad in [
@@ -1672,7 +1866,10 @@ mod tests {
         assert_eq!(normalize_path("/v1/../admin").as_deref(), Some("/admin"));
         assert_eq!(normalize_path("/%2e%2e/admin").as_deref(), Some("/admin"));
         assert_eq!(normalize_path("/v1%2fusers").as_deref(), Some("/v1/users"));
-        assert_eq!(normalize_path("/v1%2F..%2Fadmin").as_deref(), Some("/admin"));
+        assert_eq!(
+            normalize_path("/v1%2F..%2Fadmin").as_deref(),
+            Some("/admin")
+        );
         assert_eq!(normalize_path("/a\\b").as_deref(), Some("/a/b"));
         assert_eq!(normalize_path("/../../etc").as_deref(), Some("/etc"));
         assert_eq!(normalize_path("").as_deref(), Some("/"));
@@ -1720,5 +1917,4 @@ mod tests {
         assert!(narrowed.matches("github-mcp", Some("create_issue")));
         assert!(!narrowed.matches("github-mcp", Some("delete_repo")));
     }
-
 }

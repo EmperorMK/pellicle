@@ -1,12 +1,13 @@
 use async_trait::async_trait;
 use bytes::Bytes;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper_util::rt::TokioIo;
+use pellicle_core::limits;
 use pellicle_core::{
     install_pq_provider, AuditEvent, CapabilityLease, IssueLeaseInput, RegisterSecretInput,
     ResolveDecision, ResolveRequest, SecretMetadata, UndoResult, VaultBackend, VaultError,
 };
-use http::{Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full};
-use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -91,6 +92,20 @@ impl RemoteVaultClient {
         path: &str,
         body: Option<&Req>,
     ) -> Result<Resp, VaultError> {
+        tokio::time::timeout(
+            limits::VAULT_REQUEST_TIMEOUT,
+            self.request_json_inner(method, path, body),
+        )
+        .await
+        .map_err(|_| VaultError::Transport("vaultd request timed out".into()))?
+    }
+
+    async fn request_json_inner<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Req>,
+    ) -> Result<Resp, VaultError> {
         let host = self
             .base_url
             .host_str()
@@ -101,8 +116,9 @@ impl RemoteVaultClient {
             .port_or_known_default()
             .ok_or_else(|| VaultError::Transport("unknown vault scheme".into()))?;
 
-        let tcp = TcpStream::connect((host, port))
+        let tcp = tokio::time::timeout(limits::CONNECT_TIMEOUT, TcpStream::connect((host, port)))
             .await
+            .map_err(|_| VaultError::Transport(format!("connect vaultd {host}:{port}: timed out")))?
             .map_err(|e| VaultError::Transport(format!("connect vaultd {host}:{port}: {e}")))?;
 
         let payload = match body {
@@ -131,11 +147,10 @@ impl RemoteVaultClient {
         let resp = if is_https {
             let sni = ServerName::try_from(host.to_string())
                 .map_err(|e| VaultError::Transport(format!("invalid tls server name: {e}")))?;
-            let tls_stream = self
-                .tls_connector
-                .connect(sni, tcp)
-                .await
-                .map_err(|e| VaultError::Transport(format!("vaultd tls connect failed: {e}")))?;
+            let tls_stream =
+                self.tls_connector.connect(sni, tcp).await.map_err(|e| {
+                    VaultError::Transport(format!("vaultd tls connect failed: {e}"))
+                })?;
             let io = TokioIo::new(tls_stream);
             let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
                 .await
@@ -162,18 +177,23 @@ impl RemoteVaultClient {
         };
 
         let status = resp.status();
-        let bytes = resp
-            .into_body()
+        let bytes = Limited::new(resp.into_body(), limits::MAX_VAULT_RESPONSE_BYTES)
             .collect()
             .await
-            .map_err(|e| VaultError::Transport(format!("read resp: {e}")))?
+            .map_err(|e| {
+                VaultError::Transport(format!(
+                    "read resp (limit {} bytes): {e}",
+                    limits::MAX_VAULT_RESPONSE_BYTES
+                ))
+            })?
             .to_bytes();
 
         if status == StatusCode::UNAUTHORIZED {
             return Err(VaultError::Unauthorized);
         }
         if !status.is_success() {
-            let msg = String::from_utf8_lossy(&bytes).to_string();
+            let mut msg = String::from_utf8_lossy(&bytes).into_owned();
+            pellicle_core::cap_string(&mut msg, 512);
             return Err(VaultError::Transport(format!(
                 "vaultd returned {status}: {msg}"
             )));
@@ -261,8 +281,9 @@ impl VaultBackend for RemoteVaultClient {
     }
 
     async fn health_check(&self) -> Result<String, VaultError> {
-        let value: serde_json::Value =
-            self.request_json::<(), _>(Method::GET, "/v1/whoami", None).await?;
+        let value: serde_json::Value = self
+            .request_json::<(), _>(Method::GET, "/v1/whoami", None)
+            .await?;
         Ok(value
             .get("role")
             .and_then(|v| v.as_str())

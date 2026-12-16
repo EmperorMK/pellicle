@@ -1,11 +1,10 @@
 use crate::crypto::{seal_bytes, unseal_bytes};
 use async_trait::async_trait;
 use pellicle_core::{
-    ensure_private_parent, generate_id, generate_lease_token, generate_placeholder,
-    now_unix_secs, AuditEvent, AuditEventKind, AuthorizedSwap, CapabilityLease, DenialReason,
-    DeniedPlaceholder, IssueLeaseInput, LeaseDenialReason, RegisterSecretInput, ResolveDecision,
-    ResolveRequest, SecretMetadata, SecretRecord, TargetContext, UndoResult, VaultBackend,
-    VaultError,
+    ensure_private_parent, generate_id, generate_lease_token, generate_placeholder, now_unix_secs,
+    AuditEvent, AuditEventKind, AuthorizedSwap, CapabilityLease, DenialReason, DeniedPlaceholder,
+    IssueLeaseInput, LeaseDenialReason, RegisterSecretInput, ResolveDecision, ResolveRequest,
+    SecretMetadata, SecretRecord, TargetContext, UndoResult, VaultBackend, VaultError,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -94,7 +93,10 @@ fn open_lock_file(vault_path: &Path) -> Result<File, VaultError> {
         opts.mode(0o600);
     }
     opts.open(&lock_path).map_err(|e| {
-        VaultError::Storage(format!("open vault lock {} failed: {e}", lock_path.display()))
+        VaultError::Storage(format!(
+            "open vault lock {} failed: {e}",
+            lock_path.display()
+        ))
     })
 }
 
@@ -349,20 +351,14 @@ fn persist_state(path: &Path, key: &[u8; 32], state: &VaultState) -> Result<Vec<
                 continue;
             }
             Err(e) => {
-                return Err(VaultError::Storage(format!(
-                    "write temp vault failed: {e}"
-                )));
+                return Err(VaultError::Storage(format!("write temp vault failed: {e}")));
             }
         };
-        let write_result = file
-            .write_all(&sealed)
-            .and_then(|()| file.sync_all());
+        let write_result = file.write_all(&sealed).and_then(|()| file.sync_all());
         drop(file);
         if let Err(e) = write_result {
             let _ = fs::remove_file(&tmp);
-            return Err(VaultError::Storage(format!(
-                "write temp vault failed: {e}"
-            )));
+            return Err(VaultError::Storage(format!("write temp vault failed: {e}")));
         }
         if let Err(e) = fs::rename(&tmp, path) {
             let _ = fs::remove_file(&tmp);
@@ -383,6 +379,16 @@ fn persist_state(path: &Path, key: &[u8; 32], state: &VaultState) -> Result<Vec<
             .map(|e| e.to_string())
             .unwrap_or_else(|| "unknown error".into())
     )))
+}
+
+/// Pushes an audit event with every field byte-capped and the log
+/// itself bounded to the most recent 2000 events.
+fn push_audit(state: &mut VaultState, event: AuditEvent) {
+    state.audit.push(event.capped());
+    if state.audit.len() > 2000 {
+        let excess = state.audit.len() - 2000;
+        state.audit.drain(0..excess);
+    }
 }
 
 #[async_trait]
@@ -655,10 +661,8 @@ impl VaultBackend for LocalVault {
         }
 
         if !new_events.is_empty() {
-            state.audit.extend(new_events);
-            if state.audit.len() > 2000 {
-                let excess = state.audit.len() - 2000;
-                state.audit.drain(0..excess);
+            for event in new_events {
+                push_audit(&mut state, event);
             }
             self.flush_locked(&mut state)?;
         }
@@ -699,15 +703,21 @@ impl VaultBackend for LocalVault {
         };
         let (_lock, mut state) = self.locked_state().await?;
         state.leases.insert(lease.lease_id.clone(), lease.clone());
-        state.audit.push(AuditEvent {
-            timestamp: now,
-            kind: AuditEventKind::LeaseIssued,
-            secret_id: None,
-            lease_id: Some(lease.lease_id.clone()),
-            agent_id: Some(lease.agent_id.clone()),
-            destination: "vault".into(),
-            detail: format!("issued lease {} for agent {}", lease.lease_id, lease.agent_id),
-        });
+        push_audit(
+            &mut state,
+            AuditEvent {
+                timestamp: now,
+                kind: AuditEventKind::LeaseIssued,
+                secret_id: None,
+                lease_id: Some(lease.lease_id.clone()),
+                agent_id: Some(lease.agent_id.clone()),
+                destination: "vault".into(),
+                detail: format!(
+                    "issued lease {} for agent {}",
+                    lease.lease_id, lease.agent_id
+                ),
+            },
+        );
         self.flush_locked(&mut state)?;
         Ok(lease)
     }
@@ -737,19 +747,22 @@ impl VaultBackend for LocalVault {
         if state.undo_stack.len() > 20 {
             state.undo_stack.remove(0);
         }
-        state.audit.push(AuditEvent {
-            timestamp: now,
-            kind: AuditEventKind::LeaseRevoked,
-            secret_id: None,
-            lease_id: Some(updated.lease_id.clone()),
-            agent_id: Some(updated.agent_id.clone()),
-            destination: "vault".into(),
-            detail: format!(
-                "revoked lease {}: {}",
-                updated.lease_id,
-                reason.unwrap_or_else(|| "operator revoked".into())
-            ),
-        });
+        push_audit(
+            &mut state,
+            AuditEvent {
+                timestamp: now,
+                kind: AuditEventKind::LeaseRevoked,
+                secret_id: None,
+                lease_id: Some(updated.lease_id.clone()),
+                agent_id: Some(updated.agent_id.clone()),
+                destination: "vault".into(),
+                detail: format!(
+                    "revoked lease {}: {}",
+                    updated.lease_id,
+                    reason.unwrap_or_else(|| "operator revoked".into())
+                ),
+            },
+        );
         self.flush_locked(&mut state)?;
         Ok(updated)
     }
@@ -827,11 +840,7 @@ impl VaultBackend for LocalVault {
 
     async fn record_audit(&self, event: AuditEvent) -> Result<(), VaultError> {
         let (_lock, mut state) = self.locked_state().await?;
-        state.audit.push(event);
-        if state.audit.len() > 2000 {
-            let excess = state.audit.len() - 2000;
-            state.audit.drain(0..excess);
-        }
+        push_audit(&mut state, event);
         self.flush_locked(&mut state)?;
         Ok(())
     }
@@ -890,15 +899,18 @@ impl VaultBackend for LocalVault {
                 }
             }
         };
-        state.audit.push(AuditEvent {
-            timestamp: now,
-            kind: AuditEventKind::UndoApplied,
-            secret_id: None,
-            lease_id: None,
-            agent_id: None,
-            destination: "vault".into(),
-            detail: result.detail.clone(),
-        });
+        push_audit(
+            &mut state,
+            AuditEvent {
+                timestamp: now,
+                kind: AuditEventKind::UndoApplied,
+                secret_id: None,
+                lease_id: None,
+                agent_id: None,
+                destination: "vault".into(),
+                detail: result.detail.clone(),
+            },
+        );
         self.flush_locked(&mut state)?;
         Ok(result)
     }

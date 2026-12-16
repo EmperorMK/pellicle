@@ -1,15 +1,16 @@
 use crate::crypto::ct_eq;
 use bytes::Bytes;
-use pellicle_core::{
-    install_pq_provider, now_unix_secs, AuditEvent, AuditEventKind, DenialReason,
-    DeniedPlaceholder, IssueLeaseInput, RegisterSecretInput, ResolveDecision, ResolveRequest,
-    VaultBackend, VaultError,
-};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use pellicle_core::limits;
+use pellicle_core::{
+    check_header_limits, install_pq_provider, now_unix_secs, AuditEvent, AuditEventKind,
+    DenialReason, DeniedPlaceholder, IssueLeaseInput, RegisterSecretInput, ResolveDecision,
+    ResolveRequest, VaultBackend, VaultError,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io::BufReader;
@@ -17,6 +18,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 use tracing::{error, info};
 
@@ -108,6 +110,20 @@ impl RateLimiter {
     fn allow(&self, ip: IpAddr, bucket: &'static str, limit: u32) -> bool {
         let now = Instant::now();
         let mut hits = self.hits.lock().unwrap();
+        // Bound the map itself: a flood of distinct source IPs must
+        // not grow it without limit. Expired buckets are pruned, and
+        // past the cap new sources are refused (fail closed).
+        if hits.len() > 10_000 {
+            hits.retain(|_, queue| {
+                queue
+                    .back()
+                    .map(|last| now.duration_since(*last) < Duration::from_secs(60))
+                    .unwrap_or(false)
+            });
+            if hits.len() > 10_000 && !hits.contains_key(&(ip, bucket)) {
+                return false;
+            }
+        }
         let queue = hits.entry((ip, bucket)).or_default();
         while let Some(front) = queue.front() {
             if now.duration_since(*front) >= Duration::from_secs(60) {
@@ -129,6 +145,9 @@ impl RateLimiter {
     fn is_limited(&self, ip: IpAddr, bucket: &'static str, limit: u32) -> bool {
         let now = Instant::now();
         let mut hits = self.hits.lock().unwrap();
+        if hits.len() > 10_000 && !hits.contains_key(&(ip, bucket)) {
+            return true;
+        }
         let queue = hits.entry((ip, bucket)).or_default();
         while let Some(front) = queue.front() {
             if now.duration_since(*front) >= Duration::from_secs(60) {
@@ -138,16 +157,6 @@ impl RateLimiter {
             }
         }
         queue.len() >= limit as usize
-    }
-}
-
-fn cap_bytes(value: &mut String, max: usize) {
-    if value.len() > max {
-        let mut end = max;
-        while end > 0 && !value.is_char_boundary(end) {
-            end -= 1;
-        }
-        value.truncate(end);
     }
 }
 
@@ -172,17 +181,7 @@ fn sanitize_audit_event(
         ));
     }
     event.timestamp = now_unix_secs();
-    cap_bytes(&mut event.destination, 512);
-    cap_bytes(&mut event.detail, 1024);
-    for field in [
-        &mut event.secret_id,
-        &mut event.lease_id,
-        &mut event.agent_id,
-    ] {
-        if let Some(value) = field {
-            cap_bytes(value, 128);
-        }
-    }
+    event.cap_fields();
     Ok(event)
 }
 
@@ -230,7 +229,10 @@ fn extract_bearer(req: &Request<Incoming>) -> Option<&str> {
     req.headers()
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        })
 }
 
 fn build_tls_acceptor(cert_pem: &[u8], key_pem: &[u8]) -> Result<TlsAcceptor, VaultError> {
@@ -248,6 +250,16 @@ fn build_tls_acceptor(cert_pem: &[u8], key_pem: &[u8]) -> Result<TlsAcceptor, Va
         .with_single_cert(certs, key)
         .map_err(|e| VaultError::Crypto(format!("rustls server config failed: {e}")))?;
     Ok(TlsAcceptor::from(Arc::new(cfg)))
+}
+
+fn limited_builder() -> hyper::server::conn::http1::Builder {
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .max_headers(limits::MAX_HEADER_COUNT)
+        .max_buf_size(limits::MAX_HEADERS_BUFFER_BYTES)
+        .timer(TokioTimer::new())
+        .header_read_timeout(limits::HEADER_READ_TIMEOUT);
+    builder
 }
 
 pub async fn start_vault_server(
@@ -271,6 +283,7 @@ pub async fn start_vault_server(
 
     let cfg = Arc::new(config);
     let limiter = Arc::new(RateLimiter::default());
+    let connections = Arc::new(Semaphore::new(limits::MAX_VAULTD_CONNECTIONS));
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(conn) => conn,
@@ -279,33 +292,33 @@ pub async fn start_vault_server(
                 continue;
             }
         };
+        let Ok(permit) = connections.clone().try_acquire_owned() else {
+            error!("vaultd connection limit reached; dropping {peer}");
+            continue;
+        };
         let vault = vault.clone();
         let cfg = cfg.clone();
         let limiter = limiter.clone();
         let tls = tls_acceptor.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let service = service_fn(move |req| {
                 handle_vault_http(req, peer, vault.clone(), cfg.clone(), limiter.clone())
             });
             if let Some(acceptor) = tls {
-                match acceptor.accept(stream).await {
-                    Ok(tls_stream) => {
+                match tokio::time::timeout(limits::CONNECT_TIMEOUT, acceptor.accept(stream)).await {
+                    Ok(Ok(tls_stream)) => {
                         let io = TokioIo::new(tls_stream);
-                        if let Err(e) = hyper::server::conn::http1::Builder::new()
-                            .serve_connection(io, service)
-                            .await
-                        {
+                        if let Err(e) = limited_builder().serve_connection(io, service).await {
                             error!("vaultd https connection error: {e}");
                         }
                     }
-                    Err(e) => error!("vaultd tls handshake error: {e}"),
+                    Ok(Err(e)) => error!("vaultd tls handshake error: {e}"),
+                    Err(_) => error!("vaultd tls handshake timed out"),
                 }
             } else {
                 let io = TokioIo::new(stream);
-                if let Err(e) = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(io, service)
-                    .await
-                {
+                if let Err(e) = limited_builder().serve_connection(io, service).await {
                     error!("vaultd http connection error: {e}");
                 }
             }
@@ -322,12 +335,17 @@ async fn handle_vault_http(
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    if let Err(e) = check_header_limits(
+        req.headers()
+            .iter()
+            .map(|(name, val)| (name.as_str(), val.as_bytes())),
+    ) {
+        return Ok(err_response(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE, e));
+    }
     {
         let mut hosts = req.headers().get_all(http::header::HOST).iter();
         let first = hosts.next();
-        if hosts.next().is_some()
-            || first.map(|v| v.to_str().is_err()).unwrap_or(false)
-        {
+        if hosts.next().is_some() || first.map(|v| v.to_str().is_err()).unwrap_or(false) {
             return Ok(err_response(
                 StatusCode::BAD_REQUEST,
                 "duplicate or invalid Host header",
@@ -350,7 +368,10 @@ async fn handle_vault_http(
     }
     let Some(token) = extract_bearer(&req) else {
         limiter.allow(peer.ip(), "auth_failure", cfg.auth_failure_limit_per_minute);
-        return Ok(err_response(StatusCode::UNAUTHORIZED, "missing bearer token"));
+        return Ok(err_response(
+            StatusCode::UNAUTHORIZED,
+            "missing bearer token",
+        ));
     };
     let is_admin = ct_eq(token.as_bytes(), cfg.admin_token.as_bytes());
     let is_proxy = ct_eq(token.as_bytes(), cfg.proxy_token.as_bytes()) || is_admin;
@@ -362,13 +383,28 @@ async fn handle_vault_http(
 
     // Byte-cap request bodies: audit posts are small, everything else
     // fits in 1 MiB. Unbounded collect would be a memory DoS.
-    let body_cap = if path == "/v1/audit" { 16 * 1024 } else { 1024 * 1024 };
-    let body_bytes = match Limited::new(req.into_body(), body_cap).collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(_) => {
+    let body_cap = if path == "/v1/audit" {
+        16 * 1024
+    } else {
+        1024 * 1024
+    };
+    let body_bytes = match tokio::time::timeout(
+        limits::CLIENT_BODY_TIMEOUT,
+        Limited::new(req.into_body(), body_cap).collect(),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b.to_bytes(),
+        Ok(Err(_)) => {
             return Ok(err_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "request body too large",
+            ))
+        }
+        Err(_) => {
+            return Ok(err_response(
+                StatusCode::REQUEST_TIMEOUT,
+                "timed out reading request body",
             ))
         }
     };
@@ -392,8 +428,19 @@ async fn handle_vault_http(
         }
         let resolve_req: ResolveRequest = match serde_json::from_slice(&body_bytes) {
             Ok(v) => v,
-            Err(e) => return Ok(err_response(StatusCode::BAD_REQUEST, format!("invalid json: {e}"))),
+            Err(e) => {
+                return Ok(err_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid json: {e}"),
+                ))
+            }
         };
+        if resolve_req.placeholders.len() > limits::MAX_PLACEHOLDERS_PER_REQUEST {
+            return Ok(err_response(
+                StatusCode::BAD_REQUEST,
+                "too many placeholders in resolve request",
+            ));
+        }
         return match vault.resolve_and_authorize(resolve_req).await {
             Ok(mut decision) => {
                 if !is_admin {
@@ -401,22 +448,36 @@ async fn handle_vault_http(
                 }
                 Ok(json_response(StatusCode::OK, &decision))
             }
-            Err(e) => Ok(err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+            Err(e) => Ok(err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                e.to_string(),
+            )),
         };
     }
 
     if method == Method::POST && path == "/v1/audit" {
         let ev: AuditEvent = match serde_json::from_slice(&body_bytes) {
             Ok(v) => v,
-            Err(e) => return Ok(err_response(StatusCode::BAD_REQUEST, format!("invalid json: {e}"))),
+            Err(e) => {
+                return Ok(err_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid json: {e}"),
+                ))
+            }
         };
         let ev = match sanitize_audit_event(ev, is_admin) {
             Ok(ev) => ev,
             Err(resp) => return Ok(resp),
         };
         return match vault.record_audit(ev).await {
-            Ok(()) => Ok(json_response(StatusCode::OK, &serde_json::json!({"ok": true}))),
-            Err(e) => Ok(err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+            Ok(()) => Ok(json_response(
+                StatusCode::OK,
+                &serde_json::json!({"ok": true}),
+            )),
+            Err(e) => Ok(err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                e.to_string(),
+            )),
         };
     }
 
@@ -431,38 +492,66 @@ async fn handle_vault_http(
     match (method.clone(), path.as_str()) {
         (Method::GET, "/v1/secrets") => match vault.list_secrets().await {
             Ok(list) => Ok(json_response(StatusCode::OK, &list)),
-            Err(e) => Ok(err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+            Err(e) => Ok(err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                e.to_string(),
+            )),
         },
         (Method::POST, "/v1/secrets") => {
             let input: RegisterSecretInput = match serde_json::from_slice(&body_bytes) {
                 Ok(v) => v,
-                Err(e) => return Ok(err_response(StatusCode::BAD_REQUEST, format!("invalid json: {e}"))),
+                Err(e) => {
+                    return Ok(err_response(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid json: {e}"),
+                    ))
+                }
             };
             match vault.register_secret(input).await {
                 Ok(meta) => Ok(json_response(StatusCode::CREATED, &meta)),
-                Err(e) => Ok(err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+                Err(e) => Ok(err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    e.to_string(),
+                )),
             }
         }
         (Method::DELETE, p) if p.starts_with("/v1/secrets/") => {
             let id = p.trim_start_matches("/v1/secrets/");
             match vault.remove_secret(id).await {
-                Ok(()) => Ok(json_response(StatusCode::OK, &serde_json::json!({"deleted": id}))),
+                Ok(()) => Ok(json_response(
+                    StatusCode::OK,
+                    &serde_json::json!({"deleted": id}),
+                )),
                 Err(VaultError::SecretNotFound(m)) => Ok(err_response(StatusCode::NOT_FOUND, m)),
-                Err(e) => Ok(err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+                Err(e) => Ok(err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    e.to_string(),
+                )),
             }
         }
         (Method::GET, "/v1/leases") => match vault.list_leases().await {
             Ok(list) => Ok(json_response(StatusCode::OK, &list)),
-            Err(e) => Ok(err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+            Err(e) => Ok(err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                e.to_string(),
+            )),
         },
         (Method::POST, "/v1/leases") => {
             let input: IssueLeaseInput = match serde_json::from_slice(&body_bytes) {
                 Ok(v) => v,
-                Err(e) => return Ok(err_response(StatusCode::BAD_REQUEST, format!("invalid json: {e}"))),
+                Err(e) => {
+                    return Ok(err_response(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid json: {e}"),
+                    ))
+                }
             };
             match vault.issue_lease(input).await {
                 Ok(lease) => Ok(json_response(StatusCode::CREATED, &lease)),
-                Err(e) => Ok(err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+                Err(e) => Ok(err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    e.to_string(),
+                )),
             }
         }
         (Method::POST, p) if p.starts_with("/v1/leases/") && p.ends_with("/revoke") => {
@@ -479,21 +568,35 @@ async fn handle_vault_http(
             match vault.revoke_lease(id, reason).await {
                 Ok(lease) => Ok(json_response(StatusCode::OK, &lease)),
                 Err(VaultError::LeaseNotFound(m)) => Ok(err_response(StatusCode::NOT_FOUND, m)),
-                Err(e) => Ok(err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+                Err(e) => Ok(err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    e.to_string(),
+                )),
             }
         }
         (Method::GET, "/v1/env") => match vault.render_placeholder_env().await {
             Ok(env) => Ok(json_response(StatusCode::OK, &env)),
-            Err(e) => Ok(err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+            Err(e) => Ok(err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                e.to_string(),
+            )),
         },
         (Method::GET, "/v1/audit") => match vault.list_audit(200).await {
             Ok(events) => Ok(json_response(StatusCode::OK, &events)),
-            Err(e) => Ok(err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+            Err(e) => Ok(err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                e.to_string(),
+            )),
         },
         (Method::POST, "/v1/undo") => match vault.undo_last_action().await {
             Ok(res) => Ok(json_response(StatusCode::OK, &res)),
-            Err(VaultError::NothingToUndo) => Ok(err_response(StatusCode::BAD_REQUEST, "nothing to undo")),
-            Err(e) => Ok(err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+            Err(VaultError::NothingToUndo) => {
+                Ok(err_response(StatusCode::BAD_REQUEST, "nothing to undo"))
+            }
+            Err(e) => Ok(err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                e.to_string(),
+            )),
         },
         _ => Ok(err_response(StatusCode::NOT_FOUND, "unknown endpoint")),
     }

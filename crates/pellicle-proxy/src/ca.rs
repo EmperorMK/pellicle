@@ -6,9 +6,11 @@ use rcgen::{
     Issuer, KeyPair, KeyUsagePurpose,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use std::collections::VecDeque;
 use std::io::BufReader;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub struct CertificateAuthority {
     ca_cert_pem: String,
@@ -16,7 +18,18 @@ pub struct CertificateAuthority {
     issuer: Issuer<'static, KeyPair>,
     ca_der: CertificateDer<'static>,
     leaf_cache: Mutex<LruCache<String, Arc<rustls::ServerConfig>>>,
+    /// Timestamps of recent leaf mints (cache misses). The cache is
+    /// bounded, but without a mint rate limit an attacker cycling
+    /// hostnames could evict useful leaves and burn CPU on key
+    /// generation forever; cycling now hits this limit instead.
+    mint_log: Mutex<VecDeque<Instant>>,
 }
+
+/// Max new leaf certificates minted per minute, across all hosts.
+/// Cached hosts are unaffected.
+pub const MAX_LEAF_MINTS_PER_MINUTE: usize = 120;
+/// Bounded leaf cache size.
+pub const LEAF_CACHE_CAPACITY: usize = 512;
 
 impl CertificateAuthority {
     pub fn generate() -> Result<Self> {
@@ -45,7 +58,10 @@ impl CertificateAuthority {
             ca_key_pem,
             issuer,
             ca_der,
-            leaf_cache: Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())),
+            leaf_cache: Mutex::new(LruCache::new(
+                NonZeroUsize::new(LEAF_CACHE_CAPACITY).unwrap(),
+            )),
+            mint_log: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -63,7 +79,10 @@ impl CertificateAuthority {
             ca_key_pem: key_pem.to_string(),
             issuer,
             ca_der,
-            leaf_cache: Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())),
+            leaf_cache: Mutex::new(LruCache::new(
+                NonZeroUsize::new(LEAF_CACHE_CAPACITY).unwrap(),
+            )),
+            mint_log: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -82,6 +101,24 @@ impl CertificateAuthority {
             if let Some(cfg) = cache.get(&normalized) {
                 return Ok(cfg.clone());
             }
+        }
+
+        {
+            let now = Instant::now();
+            let mut log = self.mint_log.lock().unwrap();
+            while let Some(front) = log.front() {
+                if now.duration_since(*front) >= Duration::from_secs(60) {
+                    log.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if log.len() >= MAX_LEAF_MINTS_PER_MINUTE {
+                anyhow::bail!(
+                    "leaf certificate mint rate limit exceeded ({MAX_LEAF_MINTS_PER_MINUTE} new hosts per minute); refusing to mint for {normalized}"
+                );
+            }
+            log.push_back(now);
         }
 
         let mut params = CertificateParams::new(vec![normalized.clone()])?;
@@ -110,5 +147,23 @@ impl CertificateAuthority {
         let mut cache = self.leaf_cache.lock().unwrap();
         cache.put(normalized, arc_cfg.clone());
         Ok(arc_cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaf_minting_is_rate_limited_but_cache_hits_are_not() {
+        let ca = CertificateAuthority::generate().unwrap();
+        for i in 0..MAX_LEAF_MINTS_PER_MINUTE {
+            ca.server_config_for_host(&format!("host{i}.example.com"))
+                .unwrap();
+        }
+        // Cycling to a fresh hostname is refused once the budget is spent.
+        assert!(ca.server_config_for_host("one-more.example.com").is_err());
+        // A cached host still serves.
+        assert!(ca.server_config_for_host("host0.example.com").is_ok());
     }
 }

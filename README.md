@@ -168,6 +168,30 @@ can read, including local Pellicle state. It does not isolate a hostile
 same-user process. The name is kept for compatibility; treat it as
 egress shaping.
 
+## Limits and streaming
+
+Every surface is bounded so a hostile or broken peer cannot grow
+memory or tasks without limit: proxy request and response bodies
+32 MiB, MCP HTTP bodies and MCP stdio lines 16 MiB, vaultd bodies
+1 MiB (16 MiB responses on the client), 100 headers and 64 KiB of
+header bytes per message, 128 concurrent proxy or vaultd
+connections and 64 MCP HTTP connections, a 15 second header read
+(idle) timeout, and connect, DNS, upstream header, upstream body,
+and client body timeouts on every hop. Leaf certificate minting is
+rate limited to 120 new hosts per minute on top of the 512 entry
+cache, so cycling hostnames cannot evict the cache and burn CPU
+forever. Audit event fields are byte-capped and the log keeps the
+most recent 2000 events.
+
+Responses are buffered so they can be scrubbed before reaching the
+agent. That includes SSE and other streaming responses: a stream is
+forwarded only once it completes within the body cap and the
+upstream body timeout (120 seconds). A stream that outgrows the cap
+or outlives the timeout is refused with a clear 502 rather than
+forwarded unscrubbed. Long-lived SSE endpoints that never complete
+will therefore not work through the proxy or MCP HTTP interceptor;
+that is a deliberate fail-closed tradeoff, not an oversight.
+
 ## Limitations
 
 - Same-UID hostile code defeats local mode completely, as described

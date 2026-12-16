@@ -1,27 +1,31 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use pellicle_core::{
-    apply_swaps_to_bytes, find_placeholders_in_bytes, install_pq_provider,
-    is_credential_slot_name, now_unix_secs, sanitize_child_env, scrub_secrets_in_bytes,
-    AuditEvent, AuditEventKind, AuthorizedSwap, DenialReason, ExfilMode, LeaseFailureMode,
-    ResolveRequest, ScrubCache, TargetContext, VaultBackend,
-};
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use http::{Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use pellicle_core::limits;
+use pellicle_core::{
+    apply_swaps_to_bytes, check_header_limits, connection_header_tokens,
+    find_placeholders_in_bytes, header_must_strip, install_pq_provider, is_credential_slot_name,
+    now_unix_secs, sanitize_child_env, scrub_secrets_in_bytes, AuditEvent, AuditEventKind,
+    AuthorizedSwap, DenialReason, ExfilMode, LeaseFailureMode, ResolveRequest, ScrubCache,
+    TargetContext, VaultBackend,
+};
 use rustls::pki_types::ServerName;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::BufReader;
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader as TokioBufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader as TokioBufReader,
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio_rustls::TlsConnector;
 use tracing::{error, info, warn};
 use url::Url;
@@ -338,6 +342,51 @@ pub async fn scrub_mcp_response(
     msg
 }
 
+/// Reads one newline-terminated line with a hard byte cap. Returns
+/// `Ok(None)` at EOF, `Ok(Some(Err(())))` for an overlong line (the
+/// remainder is consumed in bounded chunks so the stream resyncs at
+/// the next newline without ever buffering it), and
+/// `Ok(Some(Ok(line)))` otherwise. Memory stays bounded by `max`
+/// plus one read buffer no matter what the peer sends.
+pub async fn read_line_limited<R>(
+    reader: &mut R,
+    max: usize,
+) -> std::io::Result<Option<Result<Vec<u8>, ()>>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut line: Vec<u8> = Vec::new();
+    let mut overlong = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if line.is_empty() && !overlong {
+                return Ok(None);
+            }
+            return Ok(Some(if overlong { Err(()) } else { Ok(line) }));
+        }
+        let (chunk, consumed, found_newline) = match available.iter().position(|b| *b == b'\n') {
+            Some(pos) => (&available[..pos], pos + 1, true),
+            None => (available, available.len(), false),
+        };
+        if !overlong {
+            if line.len() + chunk.len() > max {
+                overlong = true;
+                line = Vec::new();
+            } else {
+                line.extend_from_slice(chunk);
+            }
+        }
+        reader.consume(consumed);
+        if found_newline {
+            if !overlong && line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Ok(Some(if overlong { Err(()) } else { Ok(line) }));
+        }
+    }
+}
+
 /// Bridges an MCP client stream (agent_in/agent_out) with an MCP server stream (srv_in/srv_out)
 /// over newline-delimited JSON-RPC 2.0, swapping credentials only for pinned server/tools & active leases.
 pub async fn bridge_stdio_streams<R1, W1, R2, W2>(
@@ -395,8 +444,25 @@ where
     let recent_c2s = recent_swaps.clone();
 
     let c2s_task = tokio::spawn(async move {
-        let mut lines = agent_in.lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut agent_in = agent_in;
+        loop {
+            let line = match read_line_limited(&mut agent_in, limits::MAX_MCP_LINE_BYTES).await {
+                Ok(Some(Ok(bytes))) => String::from_utf8_lossy(&bytes).into_owned(),
+                Ok(Some(Err(()))) => {
+                    warn!(
+                        "dropping overlong MCP client line (limit {} bytes)",
+                        limits::MAX_MCP_LINE_BYTES
+                    );
+                    let err = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Pellicle: MCP message exceeds buffered line limit"}});
+                    let encoded = err.to_string();
+                    let mut out = agent_out_c2s.lock().await;
+                    let _ = out.write_all(encoded.as_bytes()).await;
+                    let _ = out.write_all(b"\n").await;
+                    let _ = out.flush().await;
+                    continue;
+                }
+                _ => break,
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -412,10 +478,13 @@ where
                 Ok(InterceptOutcome::Forward { payload, swaps }) => {
                     if !swaps.is_empty() {
                         if let Some(id_val) = payload.get("id").filter(|v| !v.is_null()) {
-                            pending_c2s
-                                .lock()
-                                .await
-                                .insert(id_val.to_string(), swaps.clone());
+                            let mut pending = pending_c2s.lock().await;
+                            if pending.len() >= limits::MAX_PENDING_MCP_SWAPS {
+                                if let Some(oldest) = pending.keys().next().cloned() {
+                                    pending.remove(&oldest);
+                                }
+                            }
+                            pending.insert(id_val.to_string(), swaps.clone());
                         }
                         recent_c2s.lock().unwrap().record(&swaps);
                     }
@@ -443,8 +512,19 @@ where
 
     let server_id = cfg.server_id.clone();
     let s2c_task = tokio::spawn(async move {
-        let mut lines = srv_out.lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut srv_out = srv_out;
+        loop {
+            let line = match read_line_limited(&mut srv_out, limits::MAX_MCP_LINE_BYTES).await {
+                Ok(Some(Ok(bytes))) => String::from_utf8_lossy(&bytes).into_owned(),
+                Ok(Some(Err(()))) => {
+                    warn!(
+                        "dropping overlong MCP server line (limit {} bytes)",
+                        limits::MAX_MCP_LINE_BYTES
+                    );
+                    continue;
+                }
+                _ => break,
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -464,7 +544,8 @@ where
                 }
             };
 
-            let mut swaps_for_msg = if let Some(id_val) = parsed.get("id").filter(|v| !v.is_null()) {
+            let mut swaps_for_msg = if let Some(id_val) = parsed.get("id").filter(|v| !v.is_null())
+            {
                 pending_swaps
                     .lock()
                     .await
@@ -506,9 +587,20 @@ pub async fn scrub_child_stderr<R, W>(
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut lines = reader.lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let (scrubbed, _) = scrub_cache.lock().unwrap().scrub(line.as_bytes());
+    let mut reader = reader;
+    loop {
+        let line = match read_line_limited(&mut reader, limits::MAX_STDERR_LINE_BYTES).await {
+            Ok(Some(Ok(bytes))) => bytes,
+            Ok(Some(Err(()))) => {
+                let _ = out
+                    .write_all(b"[pellicle: overlong child stderr line dropped]\n")
+                    .await;
+                let _ = out.flush().await;
+                continue;
+            }
+            _ => break,
+        };
+        let (scrubbed, _) = scrub_cache.lock().unwrap().scrub(&line);
         let _ = out.write_all(&scrubbed).await;
         let _ = out.write_all(b"\n").await;
         let _ = out.flush().await;
@@ -541,9 +633,7 @@ pub async fn run_stdio_mcp_wrapper(
     // Only values that are placeholders pass; a real credential in
     // the parent env under the same name does not.
     for (name, value) in std::env::vars() {
-        if value.starts_with(pellicle_core::PLACEHOLDER_PREFIX)
-            && !name.starts_with("PELLICLE_")
-        {
+        if value.starts_with(pellicle_core::PLACEHOLDER_PREFIX) && !name.starts_with("PELLICLE_") {
             cmd.env(name, value);
         }
     }
@@ -649,22 +739,31 @@ pub async fn start_http_mcp_proxy(
         scrub_cache: std::sync::Mutex::new(ScrubCache::default()),
     });
 
+    let connections = Arc::new(Semaphore::new(limits::MAX_MCP_HTTP_CONNECTIONS));
     loop {
-        let (stream, _) = match listener.accept().await {
+        let (stream, peer) = match listener.accept().await {
             Ok(c) => c,
             Err(e) => {
                 error!("mcp http accept failed: {e}");
                 continue;
             }
         };
+        let Ok(permit) = connections.clone().try_acquire_owned() else {
+            warn!("MCP HTTP connection limit reached; dropping {peer}");
+            continue;
+        };
         let state = state.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let io = TokioIo::new(stream);
             let svc = service_fn(move |req| handle_http_mcp(req, state.clone()));
-            if let Err(e) = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, svc)
-                .await
-            {
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder
+                .max_headers(limits::MAX_HEADER_COUNT)
+                .max_buf_size(limits::MAX_HEADERS_BUFFER_BYTES)
+                .timer(TokioTimer::new())
+                .header_read_timeout(limits::HEADER_READ_TIMEOUT);
+            if let Err(e) = builder.serve_connection(io, svc).await {
                 error!("mcp http connection error: {e}");
             }
         });
@@ -679,12 +778,33 @@ struct HttpMcpState {
     scrub_cache: std::sync::Mutex<ScrubCache>,
 }
 
+fn mcp_text_response(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
+    let mut resp = Response::new(Full::new(body.into()));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    resp
+}
+
+fn mcp_error(status: StatusCode, message: &str) -> Response<Full<Bytes>> {
+    mcp_text_response(status, Bytes::from(json!({"error": message}).to_string()))
+}
+
 async fn handle_http_mcp(
     req: Request<Incoming>,
     state: Arc<HttpMcpState>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let method = req.method().clone();
     let req_headers = req.headers().clone();
+    if let Err(e) = check_header_limits(
+        req_headers
+            .iter()
+            .map(|(name, val)| (name.as_str(), val.as_bytes())),
+    ) {
+        return Ok(mcp_error(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE, &e));
+    }
     // Exactly one valid Host header; the forwarded Host is derived
     // from the configured upstream, never copied from the client.
     {
@@ -693,20 +813,20 @@ async fn handle_http_mcp(
         let duplicate = hosts.next().is_some();
         let invalid = first.map(|v| v.to_str().is_err()).unwrap_or(false);
         if duplicate || invalid {
-            return Ok(Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .header(CONTENT_TYPE, "application/json")
-                .body(Full::new(Bytes::from(
-                    "{\"error\":\"duplicate or invalid Host header\"}",
-                )))
-                .unwrap());
+            return Ok(mcp_error(
+                StatusCode::BAD_REQUEST,
+                "duplicate or invalid Host header",
+            ));
         }
     }
     if let Some(expected) = &state.cfg.client_auth_token {
         let presented = req_headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+            .and_then(|v| {
+                v.strip_prefix("Bearer ")
+                    .or_else(|| v.strip_prefix("bearer "))
+            })
             .map(|v| v.trim().to_string())
             .or_else(|| {
                 req_headers
@@ -725,22 +845,42 @@ async fn handle_http_mcp(
             })
             .unwrap_or(false);
         if !ok {
-            return Ok(Response::builder()
-                .status(StatusCode::UNAUTHORIZED)
-                .header(CONTENT_TYPE, "application/json")
-                .body(Full::new(Bytes::from(
-                    "{\"error\":\"proxy client authentication required\"}",
-                )))
-                .unwrap());
+            return Ok(mcp_error(
+                StatusCode::UNAUTHORIZED,
+                "proxy client authentication required",
+            ));
         }
     }
-    let body_bytes = match req.into_body().collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(e) => {
-            return Ok(Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(Full::new(Bytes::from(format!("read body failed: {e}"))))
-                .unwrap());
+    if let Some(len) = req_headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        if len > limits::MAX_MCP_BODY_BYTES {
+            return Ok(mcp_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "MCP request body exceeds buffered limit",
+            ));
+        }
+    }
+    let body_bytes = match tokio::time::timeout(
+        limits::CLIENT_BODY_TIMEOUT,
+        Limited::new(req.into_body(), limits::MAX_MCP_BODY_BYTES).collect(),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b.to_bytes(),
+        Ok(Err(_)) => {
+            return Ok(mcp_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "MCP request body exceeds buffered limit or could not be read",
+            ))
+        }
+        Err(_) => {
+            return Ok(mcp_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "timed out reading MCP request body",
+            ))
         }
     };
 
@@ -763,19 +903,16 @@ async fn handle_http_mcp(
                     Bytes::from(serde_json::to_vec(&payload).unwrap_or_default())
                 }
                 Ok(InterceptOutcome::Reject { error_response }) => {
-                    return Ok(Response::builder()
-                        .status(StatusCode::FORBIDDEN)
-                        .header(CONTENT_TYPE, "application/json")
-                        .body(Full::new(Bytes::from(
-                            serde_json::to_vec(&error_response).unwrap_or_default(),
-                        )))
-                        .unwrap());
+                    return Ok(mcp_text_response(
+                        StatusCode::FORBIDDEN,
+                        Bytes::from(serde_json::to_vec(&error_response).unwrap_or_default()),
+                    ));
                 }
                 Err(e) => {
-                    return Ok(Response::builder()
-                        .status(StatusCode::BAD_GATEWAY)
-                        .body(Full::new(Bytes::from(format!("MCP vault error: {e}"))))
-                        .unwrap());
+                    return Ok(mcp_error(
+                        StatusCode::BAD_GATEWAY,
+                        &format!("MCP vault error: {e}"),
+                    ));
                 }
             }
         } else {
@@ -785,7 +922,11 @@ async fn handle_http_mcp(
         body_bytes
     };
 
-    let host = state.upstream_url.host_str().unwrap_or("localhost");
+    let host = state
+        .upstream_url
+        .host_str()
+        .unwrap_or("localhost")
+        .to_string();
     let is_https = state.upstream_url.scheme() == "https";
     let port = state
         .upstream_url
@@ -795,79 +936,186 @@ async fn handle_http_mcp(
         Some(q) => format!("{}?{}", state.upstream_url.path(), q),
         None => state.upstream_url.path().to_string(),
     };
+    let path_q = if path_q.is_empty() {
+        "/".to_string()
+    } else {
+        path_q
+    };
 
     let mut out_req = Request::builder().method(method).uri(path_q);
     {
-        let h = out_req.headers_mut().unwrap();
+        let Some(h) = out_req.headers_mut() else {
+            return Ok(mcp_error(
+                StatusCode::BAD_GATEWAY,
+                "could not build upstream MCP request",
+            ));
+        };
+        let connection_tokens: Vec<String> = req_headers
+            .get_all("connection")
+            .iter()
+            .flat_map(|v| connection_header_tokens(v.as_bytes()))
+            .collect();
         for (name, val) in req_headers.iter() {
-            // Never forward Pellicle control headers upstream. When
-            // client auth is configured, Authorization carried the
-            // proxy credential, so it is stripped too rather than
-            // leaked to the MCP upstream.
+            // Never forward Pellicle control headers, hop-by-hop
+            // headers (including Connection-named ones), or framing
+            // we recompute. When client auth is configured,
+            // Authorization carried the proxy credential, so it is
+            // stripped too rather than leaked upstream.
             if name == HOST
                 || name == CONTENT_LENGTH
                 || name.as_str() == "accept-encoding"
                 || name.as_str() == "x-pellicle-lease"
                 || name.as_str() == "x-pellicle-proxy-auth"
-                || (state.cfg.client_auth_token.is_some()
-                    && name.as_str() == "authorization")
+                || header_must_strip(name.as_str(), &connection_tokens)
+                || (state.cfg.client_auth_token.is_some() && name.as_str() == "authorization")
             {
                 continue;
             }
             h.append(name.clone(), val.clone());
         }
-        h.insert(
-            HOST,
-            http::HeaderValue::from_str(&format!("{host}:{port}")).unwrap(),
-        );
+        let host_header = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        match http::HeaderValue::from_str(&host_header) {
+            Ok(v) => {
+                h.insert(HOST, v);
+            }
+            Err(_) => {
+                return Ok(mcp_error(
+                    StatusCode::BAD_GATEWAY,
+                    "invalid upstream MCP host",
+                ))
+            }
+        }
         // Identity only: a compressed MCP response cannot be scrubbed.
         h.insert(
             "accept-encoding",
             http::HeaderValue::from_static("identity"),
         );
-        h.insert(
-            CONTENT_LENGTH,
-            http::HeaderValue::from_str(&outbound_bytes.len().to_string()).unwrap(),
-        );
+        if let Ok(v) = http::HeaderValue::from_str(&outbound_bytes.len().to_string()) {
+            h.insert(CONTENT_LENGTH, v);
+        }
     }
-    let out_req = out_req.body(Full::new(outbound_bytes)).unwrap();
-
-    let tcp = match TcpStream::connect((host, port)).await {
-        Ok(s) => s,
+    let out_req = match out_req.body(Full::new(outbound_bytes)) {
+        Ok(r) => r,
         Err(e) => {
-            return Ok(Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .body(Full::new(Bytes::from(format!("connect upstream mcp: {e}"))))
-                .unwrap());
+            return Ok(mcp_error(
+                StatusCode::BAD_GATEWAY,
+                &format!("could not build upstream MCP request: {e}"),
+            ))
         }
     };
 
+    let tcp = match tokio::time::timeout(
+        limits::CONNECT_TIMEOUT,
+        TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            return Ok(mcp_error(
+                StatusCode::BAD_GATEWAY,
+                &format!("connect upstream mcp: {e}"),
+            ))
+        }
+        Err(_) => {
+            return Ok(mcp_error(
+                StatusCode::BAD_GATEWAY,
+                "connect upstream mcp: timed out",
+            ))
+        }
+    };
+
+    // Every upstream failure is a 502, never a panic: a dead or
+    // misbehaving MCP upstream must not take the proxy down.
+    macro_rules! upstream_round_trip {
+        ($stream:expr) => {{
+            let mut client_builder = hyper::client::conn::http1::Builder::new();
+            client_builder
+                .max_headers(limits::MAX_HEADER_COUNT)
+                .max_buf_size(limits::MAX_HEADERS_BUFFER_BYTES);
+            let handshake = tokio::time::timeout(
+                limits::CONNECT_TIMEOUT,
+                client_builder.handshake(TokioIo::new($stream)),
+            )
+            .await;
+            let (mut sender, conn) = match handshake {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => {
+                    return Ok(mcp_error(
+                        StatusCode::BAD_GATEWAY,
+                        &format!("upstream MCP HTTP handshake failed: {e}"),
+                    ))
+                }
+                Err(_) => {
+                    return Ok(mcp_error(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream MCP HTTP handshake timed out",
+                    ))
+                }
+            };
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            match tokio::time::timeout(
+                limits::UPSTREAM_HEADER_TIMEOUT,
+                sender.send_request(out_req),
+            )
+            .await
+            {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(e)) => {
+                    return Ok(mcp_error(
+                        StatusCode::BAD_GATEWAY,
+                        &format!("upstream MCP request failed: {e}"),
+                    ))
+                }
+                Err(_) => {
+                    return Ok(mcp_error(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream MCP request timed out",
+                    ))
+                }
+            }
+        }};
+    }
+
     let resp = if is_https {
-        let sni = ServerName::try_from(host.to_string()).unwrap();
-        let tls = match state.tls_connector.connect(sni, tcp).await {
+        let sni = match ServerName::try_from(host.clone()) {
             Ok(s) => s,
             Err(e) => {
-                return Ok(Response::builder()
-                    .status(StatusCode::BAD_GATEWAY)
-                    .body(Full::new(Bytes::from(format!("tls upstream mcp: {e}"))))
-                    .unwrap());
+                return Ok(mcp_error(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("invalid upstream MCP TLS server name: {e}"),
+                ))
             }
         };
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-            .await
-            .unwrap();
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        sender.send_request(out_req).await.unwrap()
+        let tls = match tokio::time::timeout(
+            limits::CONNECT_TIMEOUT,
+            state.tls_connector.connect(sni, tcp),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                return Ok(mcp_error(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("tls upstream mcp: {e}"),
+                ))
+            }
+            Err(_) => {
+                return Ok(mcp_error(
+                    StatusCode::BAD_GATEWAY,
+                    "tls upstream mcp: timed out",
+                ))
+            }
+        };
+        upstream_round_trip!(tls)
     } else {
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
-            .await
-            .unwrap();
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        sender.send_request(out_req).await.unwrap()
+        upstream_round_trip!(tcp)
     };
 
     if !active_swaps.is_empty() {
@@ -876,6 +1124,16 @@ async fn handle_http_mcp(
     let scrub_swaps = state.scrub_cache.lock().unwrap().snapshot();
     let status = resp.status();
     let resp_headers = resp.headers().clone();
+    if let Err(e) = check_header_limits(
+        resp_headers
+            .iter()
+            .map(|(name, val)| (name.as_str(), val.as_bytes())),
+    ) {
+        return Ok(mcp_error(
+            StatusCode::BAD_GATEWAY,
+            &format!("upstream MCP response {e}"),
+        ));
+    }
     if !scrub_swaps.is_empty() {
         if let Some(encoding) = resp_headers
             .get("content-encoding")
@@ -883,17 +1141,46 @@ async fn handle_http_mcp(
         {
             let encoding = encoding.trim().to_ascii_lowercase();
             if !encoding.is_empty() && encoding != "identity" {
-                return Ok(Response::builder()
-                    .status(StatusCode::BAD_GATEWAY)
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(Full::new(Bytes::from(
-                        "{\"error\":\"upstream MCP returned a compressed response that cannot be scrubbed; refusing to forward it\"}",
-                    )))
-                    .unwrap());
+                return Ok(mcp_error(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream MCP returned a compressed response that cannot be scrubbed; refusing to forward it",
+                ));
             }
         }
     }
-    let resp_body = resp.into_body().collect().await.unwrap().to_bytes();
+    let is_sse = resp_headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false);
+    let resp_body = match tokio::time::timeout(
+        limits::UPSTREAM_BODY_TIMEOUT,
+        Limited::new(resp.into_body(), limits::MAX_MCP_BODY_BYTES).collect(),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b.to_bytes(),
+        Ok(Err(_)) => {
+            return Ok(mcp_error(
+                StatusCode::BAD_GATEWAY,
+                &format!(
+                    "upstream MCP {} exceeds {} byte buffered limit; refusing to forward it unscrubbed",
+                    if is_sse {
+                        "SSE/streaming response"
+                    } else {
+                        "response"
+                    },
+                    limits::MAX_MCP_BODY_BYTES
+                ),
+            ))
+        }
+        Err(_) => {
+            return Ok(mcp_error(
+                StatusCode::BAD_GATEWAY,
+                "timed out reading upstream MCP response (streaming/SSE responses are buffered and must complete within the upstream body timeout)",
+            ))
+        }
+    };
 
     let final_body = if !scrub_swaps.is_empty() {
         if let Ok(json_resp) = serde_json::from_slice::<Value>(&resp_body) {
@@ -915,9 +1202,19 @@ async fn handle_http_mcp(
 
     let mut builder = Response::builder().status(status);
     {
-        let h = builder.headers_mut().unwrap();
+        let Some(h) = builder.headers_mut() else {
+            return Ok(mcp_error(
+                StatusCode::BAD_GATEWAY,
+                "could not build MCP response",
+            ));
+        };
+        let connection_tokens: Vec<String> = resp_headers
+            .get_all("connection")
+            .iter()
+            .flat_map(|v| connection_header_tokens(v.as_bytes()))
+            .collect();
         for (name, val) in resp_headers.iter() {
-            if name == CONTENT_LENGTH {
+            if name == CONTENT_LENGTH || header_must_strip(name.as_str(), &connection_tokens) {
                 continue;
             }
             let (scrubbed_val, _) = scrub_secrets_in_bytes(val.as_bytes(), &scrub_swaps);
@@ -925,10 +1222,31 @@ async fn handle_http_mcp(
                 h.append(name.clone(), hv);
             }
         }
-        h.insert(
-            CONTENT_LENGTH,
-            http::HeaderValue::from_str(&final_body.len().to_string()).unwrap(),
-        );
+        if let Ok(v) = http::HeaderValue::from_str(&final_body.len().to_string()) {
+            h.insert(CONTENT_LENGTH, v);
+        }
     }
-    Ok(builder.body(Full::new(final_body)).unwrap())
+    match builder.body(Full::new(final_body)) {
+        Ok(resp) => Ok(resp),
+        Err(e) => Ok(mcp_error(
+            StatusCode::BAD_GATEWAY,
+            &format!("could not build MCP response: {e}"),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn overlong_line_is_dropped_and_stream_resyncs() {
+        let data = b"0123456789abcdef\n{\"ok\":true}\n".to_vec();
+        let mut reader = TokioBufReader::new(&data[..]);
+        let first = read_line_limited(&mut reader, 8).await.unwrap();
+        assert_eq!(first, Some(Err(())));
+        let second = read_line_limited(&mut reader, 64).await.unwrap();
+        assert_eq!(second, Some(Ok(b"{\"ok\":true}".to_vec())));
+        assert_eq!(read_line_limited(&mut reader, 64).await.unwrap(), None);
+    }
 }
