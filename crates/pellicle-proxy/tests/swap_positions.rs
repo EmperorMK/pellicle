@@ -237,3 +237,70 @@ async fn swap_positions_and_stateful_scrubbing() {
         "stateful scrub missed base64: {resp2}"
     );
 }
+
+#[tokio::test]
+async fn duplicate_host_and_missing_host_rejected() {
+    let (upstream_port, captured) = spawn_upstream().await;
+    let vault = Arc::new(LocalVault::in_memory());
+    let ca = Arc::new(CertificateAuthority::generate().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let vault_dyn: Arc<dyn VaultBackend> = vault;
+    tokio::spawn(async move {
+        start_mitm_proxy(
+            listener,
+            vault_dyn,
+            ca,
+            ProxyConfig {
+                allow_private_ips: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    // Duplicate Host: proxy would check one, upstream route on other.
+    let dup = format!(
+        "GET http://127.0.0.1:{upstream_port}/v1 HTTP/1.1\r\n\
+         Host: 127.0.0.1:{upstream_port}\r\n\
+         Host: evil.example.com\r\n\
+         Connection: close\r\n\r\n"
+    );
+    let resp = raw_proxy_request(proxy_port, &dup).await;
+    assert!(resp.contains("400"), "duplicate host resp: {resp}");
+    assert!(resp.contains("duplicate Host"), "resp: {resp}");
+
+    // Missing Host on a plain proxy request.
+    let missing = format!(
+        "GET http://127.0.0.1:{upstream_port}/v1 HTTP/1.1\r\n\
+         Connection: close\r\n\r\n"
+    );
+    let resp = raw_proxy_request(proxy_port, &missing).await;
+    assert!(resp.contains("400"), "missing host resp: {resp}");
+
+    // Neither request reached the upstream.
+    assert_eq!(captured.lock().unwrap().len(), 0);
+
+    // A well-formed request still works, and the forwarded Host is
+    // derived from the validated destination.
+    let ok = format!(
+        "GET http://127.0.0.1:{upstream_port}/v1//users/../models HTTP/1.1\r\n\
+         Host: 127.0.0.1:{upstream_port}\r\n\
+         Connection: close\r\n\r\n"
+    );
+    let resp = raw_proxy_request(proxy_port, &ok).await;
+    assert!(resp.contains("200"), "ok resp: {resp}");
+    let cap = captured.lock().unwrap();
+    assert_eq!(cap.len(), 1);
+    assert!(
+        cap[0].request_line.contains("/v1/models"),
+        "path not normalized before forwarding: {}",
+        cap[0].request_line
+    );
+    assert!(
+        cap[0].headers.contains(&format!("127.0.0.1:{upstream_port}")),
+        "forwarded host not derived: {}",
+        cap[0].headers
+    );
+}

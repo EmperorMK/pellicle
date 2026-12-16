@@ -3,7 +3,8 @@ use anyhow::Result;
 use bytes::Bytes;
 use pellicle_core::{
     apply_swaps_to_body, apply_swaps_to_bytes, find_placeholders_in_bytes, install_pq_provider,
-    normalize_host, now_unix_secs, parse_authority_host_port, scrub_secrets_in_bytes, AuditEvent,
+    normalize_host, normalize_path, now_unix_secs, parse_authority_host_port,
+    scrub_secrets_in_bytes, AuditEvent,
     AuditEventKind, AuthorizedSwap, DenialReason, ExfilMode, LeaseFailureMode, ResolveRequest,
     ScrubCache, TargetContext, VaultBackend,
 };
@@ -509,19 +510,56 @@ async fn handle_transparent_plain(
     dest_port: u16,
     state: Arc<ProxyState>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
-    let Some(host_hdr) = req.headers().get(HOST).and_then(|v| v.to_str().ok()) else {
-        return Ok(text_response(
-            StatusCode::BAD_REQUEST,
-            "Pellicle: missing Host header",
-        ));
+    let host_hdr = match require_single_host(req.headers()) {
+        Ok(v) => v,
+        Err(resp) => return Ok(resp),
     };
-    let Some((dest_host, dest_port)) = parse_authority_host_port(host_hdr, dest_port) else {
+    let Some((dest_host, dest_port)) = parse_authority_host_port(&host_hdr, dest_port) else {
         return Ok(text_response(
             StatusCode::BAD_REQUEST,
             "Pellicle: invalid Host header",
         ));
     };
     Ok(forward_and_swap(req, dest_host, dest_port, false, state).await)
+}
+
+/// Exactly one valid Host header, or a 400. Duplicate Host headers
+/// are the classic anti-fronting bypass (the proxy checks one, the
+/// upstream routes on the other), and a non-UTF8 Host cannot be
+/// canonicalized, so both are rejected outright. Returns the raw
+/// value for the caller to parse against its destination.
+fn single_host_header(
+    headers: &HeaderMap,
+) -> Result<Option<String>, Response<Full<Bytes>>> {
+    let mut values = headers.get_all(HOST).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(text_response(
+            StatusCode::BAD_REQUEST,
+            "Pellicle: duplicate Host headers rejected",
+        ));
+    }
+    match first.to_str() {
+        Ok(v) if !v.trim().is_empty() => Ok(Some(v.to_string())),
+        _ => Err(text_response(
+            StatusCode::BAD_REQUEST,
+            "Pellicle: invalid Host header",
+        )),
+    }
+}
+
+fn require_single_host(
+    headers: &HeaderMap,
+) -> Result<String, Response<Full<Bytes>>> {
+    match single_host_header(headers)? {
+        Some(v) => Ok(v),
+        None => Err(text_response(
+            StatusCode::BAD_REQUEST,
+            "Pellicle: missing Host header",
+        )),
+    }
 }
 
 fn text_response(status: StatusCode, body: impl Into<String>) -> Response<Full<Bytes>> {
@@ -548,6 +586,20 @@ async fn handle_outer_request(
                 "invalid CONNECT authority",
             ));
         };
+        // Exactly one Host header, matching the CONNECT authority.
+        let connect_host_hdr = match require_single_host(req.headers()) {
+            Ok(v) => v,
+            Err(resp) => return Ok(resp),
+        };
+        match parse_authority_host_port(&connect_host_hdr, connect_port) {
+            Some((hh, hp)) if hh == connect_host && hp == connect_port => {}
+            _ => {
+                return Ok(text_response(
+                    StatusCode::MISDIRECTED_REQUEST,
+                    "Pellicle: CONNECT Host header does not match CONNECT authority",
+                ));
+            }
+        }
 
         let leaf_cfg = match state.ca.server_config_for_host(&connect_host) {
             Ok(cfg) => cfg,
@@ -612,8 +664,12 @@ async fn handle_outer_request(
             "invalid target authority",
         ));
     };
-    if let Some(host_hdr) = req.headers().get(HOST).and_then(|v| v.to_str().ok()) {
-        if let Some((hdr_host, hdr_port)) = parse_authority_host_port(host_hdr, dest_port) {
+    {
+        let host_hdr = match require_single_host(req.headers()) {
+            Ok(v) => v,
+            Err(resp) => return Ok(resp),
+        };
+        if let Some((hdr_host, hdr_port)) = parse_authority_host_port(&host_hdr, dest_port) {
             if hdr_host != dest_host || hdr_port != dest_port {
                 let _ = state
                     .vault
@@ -652,7 +708,8 @@ async fn handle_inner_https_request(
     // Anti-domain-fronting: inner Host header & URI authority must strictly match CONNECT host
     if let Some(uri_auth) = req.uri().authority() {
         match parse_authority_host_port(uri_auth.as_str(), connect_port) {
-            Some((uh, _)) if uh == normalize_host(&connect_host) => {}
+            Some((uh, up))
+                if uh == normalize_host(&connect_host) && up == connect_port => {}
             _ => {
                 let _ = state
                     .vault
@@ -674,8 +731,12 @@ async fn handle_inner_https_request(
         }
     }
 
-    if let Some(host_hdr) = req.headers().get(HOST).and_then(|v| v.to_str().ok()) {
-        match parse_authority_host_port(host_hdr, connect_port) {
+    {
+        let host_hdr = match require_single_host(req.headers()) {
+            Ok(v) => v,
+            Err(resp) => return Ok(resp),
+        };
+        match parse_authority_host_port(&host_hdr, connect_port) {
             Some((hh, hp)) if hh == normalize_host(&connect_host) && hp == connect_port => {}
             _ => {
                 let _ = state
@@ -741,11 +802,29 @@ async fn forward_and_swap(
     }
 
     let method = req.method().clone();
-    let path_and_query = req
+    let raw_path_and_query = req
         .uri()
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
+    // Normalize the path before the pin check and forward the
+    // normalized form, so dot segments, encoded slashes, and
+    // duplicate slashes cannot make the checked path differ from the
+    // path the upstream routes on.
+    let (raw_path_part, raw_query_part) = match raw_path_and_query.split_once('?') {
+        Some((p, q)) => (p.to_string(), Some(q.to_string())),
+        None => (raw_path_and_query.clone(), None),
+    };
+    let Some(normalized_path) = normalize_path(&raw_path_part) else {
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "Pellicle: malformed percent-encoding in request path",
+        );
+    };
+    let path_and_query = match &raw_query_part {
+        Some(q) => format!("{normalized_path}?{q}"),
+        None => normalized_path.clone(),
+    };
     let lease_token = extract_lease_token(req.headers(), state.config.default_lease_token.as_deref());
 
     let orig_headers = req.headers().clone();
@@ -892,6 +971,7 @@ async fn forward_and_swap(
     for (name, val) in orig_headers.iter() {
         // Always strip proxy/lease control headers and hop-by-hop framing headers we recompute
         if name == LEASE_HEADER
+            || name == HOST
             || name == PROXY_AUTHORIZATION
             || name.as_str().eq_ignore_ascii_case("proxy-connection")
             || name.as_str().eq_ignore_ascii_case("accept-encoding")
@@ -921,11 +1001,19 @@ async fn forward_and_swap(
         "accept-encoding",
         HeaderValue::from_static("identity"),
     );
-    if !out_headers.contains_key(HOST) {
-        let host_val = if (is_tls && dest_port == 443) || (!is_tls && dest_port == 80) {
-            dest_host.clone()
+    // The forwarded Host is always derived from the validated
+    // destination, never copied from the client: what the pin and
+    // fronting checks validated is what the upstream routes on.
+    {
+        let host_part = if dest_host.contains(':') {
+            format!("[{dest_host}]")
         } else {
-            format!("{}:{}", dest_host, dest_port)
+            dest_host.clone()
+        };
+        let host_val = if (is_tls && dest_port == 443) || (!is_tls && dest_port == 80) {
+            host_part
+        } else {
+            format!("{host_part}:{dest_port}")
         };
         if let Ok(hv) = HeaderValue::from_str(&host_val) {
             out_headers.insert(HOST, hv);

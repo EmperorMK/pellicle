@@ -322,6 +322,18 @@ async fn handle_vault_http(
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    {
+        let mut hosts = req.headers().get_all(http::header::HOST).iter();
+        let first = hosts.next();
+        if hosts.next().is_some()
+            || first.map(|v| v.to_str().is_err()).unwrap_or(false)
+        {
+            return Ok(err_response(
+                StatusCode::BAD_REQUEST,
+                "duplicate or invalid Host header",
+            ));
+        }
+    }
 
     if method == Method::GET && path == "/health" {
         return Ok(json_response(

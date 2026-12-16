@@ -77,47 +77,160 @@ pub fn normalize_host(raw: &str) -> String {
     no_brackets.trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// Canonicalizes and validates a host name or IP literal.
+///
+/// Lowercases, strips one trailing dot and IPv6 brackets, and rejects
+/// anything that is not a plausible DNS name or IP: empty labels,
+/// underscores, whitespace, percent-encoding, userinfo, non-ASCII
+/// (use punycode), labels starting or ending with a hyphen, and
+/// overlong names. Two spellings of the same host canonicalize to the
+/// same string, so pin, Host header, and CONNECT authority checks all
+/// compare the same form.
+pub fn canonicalize_host(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 254 || !raw.is_ascii() {
+        return None;
+    }
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let host = normalize_host(raw);
+    if host.is_empty() || host.len() > 253 {
+        return None;
+    }
+    // IP literals: accept canonical forms only, via std parsing.
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Some(ip.to_string());
+    }
+    if host.contains(':') {
+        // Colons only appear in IPv6 literals, handled above.
+        return None;
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return None;
+        }
+    }
+    Some(host)
+}
+
+/// Normalizes a URL path for pin matching and forwarding, so the path
+/// the pin checked is the path the upstream receives.
+///
+/// Percent-encoded dots and slashes are decoded, duplicate slashes
+/// collapse, backslashes become slashes, and `.` / `..` segments are
+/// resolved without escaping above the root. Other percent-encodings
+/// are kept, with uppercase hex; unreserved characters are decoded.
+/// Returns None for a malformed percent escape.
+pub fn normalize_path(raw: &str) -> Option<String> {
+    let path = raw.split('?').next().unwrap_or(raw);
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let hex = path.get(i + 1..i + 3)?;
+                let value = u8::from_str_radix(hex, 16).ok()?;
+                match value {
+                    // Decode dots, slashes, backslashes, and
+                    // unreserved characters so encoded forms cannot
+                    // sneak past segment checks.
+                    b'.' | b'/' | b'\\' | b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-'
+                    | b'_' | b'~' => decoded.push(value),
+                    _ => {
+                        decoded.extend_from_slice(format!("%{value:02X}").as_bytes());
+                    }
+                }
+                i += 3;
+            }
+            b'\\' => {
+                decoded.push(b'/');
+                i += 1;
+            }
+            b => {
+                decoded.push(b);
+                i += 1;
+            }
+        }
+    }
+    let decoded = String::from_utf8(decoded).ok()?;
+    let trailing_slash = decoded.ends_with('/') && decoded.len() > 1;
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in decoded.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let mut out = String::from("/");
+    out.push_str(&segments.join("/"));
+    if trailing_slash && !segments.is_empty() {
+        out.push('/');
+    }
+    Some(out)
+}
+
 pub fn parse_authority_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
     let trimmed = authority.trim();
-    if trimmed.is_empty() || trimmed.contains('@') || trimmed.contains('/') || trimmed.contains('\\') {
+    if trimmed.is_empty()
+        || trimmed.contains('@')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return None;
     }
     if trimmed.starts_with('[') {
         let end = trimmed.find(']')?;
-        let host = normalize_host(&trimmed[..=end]);
+        let host = canonicalize_host(&trimmed[..=end])?;
         let rest = &trimmed[end + 1..];
         let port = if rest.is_empty() {
             default_port
         } else if let Some(p) = rest.strip_prefix(':') {
-            p.parse::<u16>().ok()?
+            parse_port(p)?
         } else {
             return None;
         };
-        if host.is_empty() {
-            return None;
-        }
         return Some((host, port));
     }
     if let Some((host_part, port_part)) = trimmed.rsplit_once(':') {
         if host_part.contains(':') {
-            // Bare IPv6 without brackets
-            let host = normalize_host(trimmed);
+            // Bare IPv6 without brackets: only valid as a whole.
+            let host = canonicalize_host(trimmed)?;
             return Some((host, default_port));
         }
-        let host = normalize_host(host_part);
-        let port = port_part.parse::<u16>().ok()?;
-        if host.is_empty() {
-            return None;
-        }
+        let host = canonicalize_host(host_part)?;
+        let port = parse_port(port_part)?;
         Some((host, port))
     } else {
-        let host = normalize_host(trimmed);
-        if host.is_empty() {
-            None
-        } else {
-            Some((host, default_port))
-        }
+        let host = canonicalize_host(trimmed)?;
+        Some((host, default_port))
     }
+}
+
+fn parse_port(raw: &str) -> Option<u16> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // No leading zeros: "0443" is a classic parser differential.
+    if raw.len() > 1 && raw.starts_with('0') {
+        return None;
+    }
+    let port: u16 = raw.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some(port)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -150,9 +263,26 @@ pub struct HostPin {
     /// false, for the same logging reasons as the query string.
     #[serde(default)]
     pub allow_path_swap: bool,
+    /// Explicit wildcard: any port. Without this, a pin with no port
+    /// matches nothing. Empty used to mean any, which made a forgotten
+    /// port silently permissive; now permissive must be said out loud.
+    #[serde(default)]
+    pub allow_any_port: bool,
+    /// Explicit wildcard: any method. Without this, a pin with no
+    /// methods matches nothing.
+    #[serde(default)]
+    pub allow_any_method: bool,
+    /// Explicit wildcard: any path. Without this, a pin with no path
+    /// prefixes matches nothing.
+    #[serde(default)]
+    pub allow_any_path: bool,
 }
 
 impl HostPin {
+    /// A host pin with explicit any-method and any-path wildcards.
+    /// The port is still required: call `with_port` or
+    /// `with_any_port`, otherwise the pin matches nothing and
+    /// registration rejects it.
     pub fn exact(host: impl Into<String>) -> Self {
         Self {
             host: normalize_host(&host.into()),
@@ -163,7 +293,64 @@ impl HostPin {
             allow_query_swap: false,
             allow_body_swap: false,
             allow_path_swap: false,
+            allow_any_port: false,
+            allow_any_method: true,
+            allow_any_path: true,
         }
+    }
+
+    pub fn with_any_port(mut self) -> Self {
+        self.allow_any_port = true;
+        self
+    }
+
+    pub fn with_methods(mut self, methods: Vec<String>) -> Self {
+        self.methods = methods;
+        self.allow_any_method = false;
+        self
+    }
+
+    pub fn with_path_prefixes(mut self, prefixes: Vec<String>) -> Self {
+        self.path_prefixes = prefixes;
+        self.allow_any_path = false;
+        self
+    }
+
+    /// Registration-time validation: every dimension must be either
+    /// narrowed or an explicit wildcard. A pin that is silently
+    /// permissive because a field was left empty is rejected, with a
+    /// message naming the fix.
+    pub fn validate_registration(&self) -> Result<(), String> {
+        if canonicalize_host(&self.host).is_none() {
+            return Err(format!("pin host '{}' is not a valid host name or IP", self.host));
+        }
+        if self.port.is_none() && !self.allow_any_port {
+            return Err(format!(
+                "pin for '{}' has no port: specify host:port, or explicitly allow any port",
+                self.host
+            ));
+        }
+        if self.methods.is_empty() && !self.allow_any_method {
+            return Err(format!(
+                "pin for '{}' has no methods: list methods, or explicitly allow any method",
+                self.host
+            ));
+        }
+        if self.path_prefixes.is_empty() && !self.allow_any_path {
+            return Err(format!(
+                "pin for '{}' has no path prefixes: list path prefixes, or explicitly allow any path",
+                self.host
+            ));
+        }
+        for prefix in &self.path_prefixes {
+            if !prefix.starts_with('/') {
+                return Err(format!(
+                    "pin path prefix '{prefix}' for '{}' must start with '/'",
+                    self.host
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn with_port(mut self, port: u16) -> Self {
@@ -177,17 +364,32 @@ impl HostPin {
     }
 
     pub fn matches(&self, dest_host: &str, dest_port: u16, method: &str, path: &str) -> bool {
-        let pinned = normalize_host(&self.host);
-        let target = normalize_host(dest_host);
-        if pinned.is_empty() || pinned != target {
+        let Some(pinned) = canonicalize_host(&self.host) else {
+            return false;
+        };
+        let Some(target) = canonicalize_host(dest_host) else {
+            return false;
+        };
+        if pinned != target {
             return false;
         }
-        if let Some(p) = self.port {
-            if p != dest_port {
-                return false;
+        match self.port {
+            Some(p) => {
+                if p != dest_port {
+                    return false;
+                }
+            }
+            None => {
+                if !self.allow_any_port {
+                    return false;
+                }
             }
         }
-        if !self.methods.is_empty() {
+        if self.methods.is_empty() {
+            if !self.allow_any_method {
+                return false;
+            }
+        } else {
             let m_upper = method.to_ascii_uppercase();
             if !self
                 .methods
@@ -197,14 +399,26 @@ impl HostPin {
                 return false;
             }
         }
-        if !self.path_prefixes.is_empty() {
-            let clean_path = path.split('?').next().unwrap_or(path);
+        if self.path_prefixes.is_empty() {
+            if !self.allow_any_path {
+                return false;
+            }
+        } else {
+            // Pin matching happens on the normalized path, with a
+            // segment boundary: /v1 matches /v1 and /v1/users, never
+            // /v1evil, and /v1/../admin normalizes before the check.
+            let Some(clean_path) = normalize_path(path) else {
+                return false;
+            };
             let ok = self.path_prefixes.iter().any(|prefix| {
+                let Some(prefix) = normalize_path(prefix) else {
+                    return false;
+                };
                 if prefix == "/" {
                     return true;
                 }
                 let p = prefix.trim_end_matches('/');
-                clean_path == p || clean_path.starts_with(&format!("{}/", p))
+                clean_path == p || clean_path.starts_with(&format!("{p}/"))
             });
             if !ok {
                 return false;
@@ -230,16 +444,42 @@ pub struct McpPin {
     /// the placeholder, optionally Bearer prefixed).
     #[serde(default)]
     pub allow_argument_swap: bool,
+    /// Explicit wildcard: any tool on this server. Without this, a
+    /// pin with no allowed tools matches nothing.
+    #[serde(default)]
+    pub allow_any_tool: bool,
 }
 
 impl McpPin {
+    /// A server pin with an explicit any-tool wildcard. Narrow it
+    /// with `with_tools` to restrict to named tools.
     pub fn server(server_id: impl Into<String>) -> Self {
         Self {
             server_id: server_id.into(),
             allowed_tools: Vec::new(),
             allow_cleartext: false,
             allow_argument_swap: false,
+            allow_any_tool: true,
         }
+    }
+
+    pub fn with_tools(mut self, tools: Vec<String>) -> Self {
+        self.allowed_tools = tools;
+        self.allow_any_tool = false;
+        self
+    }
+
+    pub fn validate_registration(&self) -> Result<(), String> {
+        if self.server_id.trim().is_empty() {
+            return Err("MCP pin server id must not be empty".to_string());
+        }
+        if self.allowed_tools.is_empty() && !self.allow_any_tool {
+            return Err(format!(
+                "MCP pin for '{}' has no allowed tools: list tools, or explicitly allow any tool",
+                self.server_id
+            ));
+        }
+        Ok(())
     }
 
     pub fn matches(&self, server_id: &str, tool_name: Option<&str>) -> bool {
@@ -247,7 +487,7 @@ impl McpPin {
             return false;
         }
         if self.allowed_tools.is_empty() {
-            return true;
+            return self.allow_any_tool;
         }
         match tool_name {
             Some(tool) => self.allowed_tools.iter().any(|t| t == tool),
@@ -559,6 +799,8 @@ pub enum VaultError {
     NothingToUndo,
     #[error("unauthorized vault access")]
     Unauthorized,
+    #[error("invalid input: {0}")]
+    Invalid(String),
     #[error("vault storage error: {0}")]
     Storage(String),
     #[error("vault crypto error: {0}")]
@@ -1385,6 +1627,91 @@ mod tests {
         assert!(!snap.iter().any(|s| s.placeholder == "pl_ph_openai_deadbeef"));
         // After the TTL everything is forgotten.
         assert!(cache.snapshot_at(2000).is_empty());
+    }
+
+    #[test]
+    fn canonical_host_validation() {
+        assert_eq!(canonicalize_host("API.OpenAI.com.").as_deref(), Some("api.openai.com"));
+        assert_eq!(canonicalize_host("[::1]").as_deref(), Some("::1"));
+        assert_eq!(canonicalize_host("127.0.0.1").as_deref(), Some("127.0.0.1"));
+        for bad in [
+            "",
+            "evil_host.com",
+            "a..b.com",
+            "-bad.com",
+            "bad-.com",
+            "ho st.com",
+            "user@evil.com",
+            "%65vil.com",
+            "evil.com:443",
+            "münchen.de",
+        ] {
+            assert_eq!(canonicalize_host(bad), None, "{bad} should be rejected");
+        }
+        assert_eq!(
+            parse_authority_host_port("api.openai.com:443", 80),
+            Some(("api.openai.com".into(), 443))
+        );
+        // Leading zero ports and port 0 are parser differentials.
+        assert_eq!(parse_authority_host_port("api.openai.com:0443", 80), None);
+        assert_eq!(parse_authority_host_port("api.openai.com:0", 80), None);
+        assert_eq!(parse_authority_host_port("api.openai.com:", 80), None);
+    }
+
+    #[test]
+    fn path_normalization_and_segment_boundary() {
+        assert_eq!(normalize_path("/v1//users").as_deref(), Some("/v1/users"));
+        assert_eq!(normalize_path("/v1/./users").as_deref(), Some("/v1/users"));
+        assert_eq!(normalize_path("/v1/../admin").as_deref(), Some("/admin"));
+        assert_eq!(normalize_path("/%2e%2e/admin").as_deref(), Some("/admin"));
+        assert_eq!(normalize_path("/v1%2fusers").as_deref(), Some("/v1/users"));
+        assert_eq!(normalize_path("/v1%2F..%2Fadmin").as_deref(), Some("/admin"));
+        assert_eq!(normalize_path("/a\\b").as_deref(), Some("/a/b"));
+        assert_eq!(normalize_path("/../../etc").as_deref(), Some("/etc"));
+        assert_eq!(normalize_path("").as_deref(), Some("/"));
+        assert_eq!(normalize_path("/v1/%zz"), None);
+        assert_eq!(normalize_path("/v1/%2"), None);
+
+        let pin = HostPin::exact("api.example.com")
+            .with_port(443)
+            .with_path_prefixes(vec!["/v1".into()]);
+        assert!(pin.matches("api.example.com", 443, "GET", "/v1"));
+        assert!(pin.matches("api.example.com", 443, "GET", "/v1/users"));
+        assert!(!pin.matches("api.example.com", 443, "GET", "/v1evil"));
+        assert!(!pin.matches("api.example.com", 443, "GET", "/v1/../admin"));
+        assert!(!pin.matches("api.example.com", 443, "GET", "/%2e%2e/admin"));
+        assert!(pin.matches("api.example.com", 443, "GET", "//v1//users"));
+        assert!(pin.matches("API.example.COM.", 443, "GET", "/v1/users"));
+    }
+
+    #[test]
+    fn pin_defaults_are_strict_not_permissive() {
+        // No port, no explicit wildcard: matches nothing, and
+        // registration validation rejects it.
+        let pin = HostPin::exact("api.example.com");
+        assert!(!pin.matches("api.example.com", 443, "GET", "/v1"));
+        assert!(pin.validate_registration().is_err());
+        let pin = pin.with_any_port();
+        assert!(pin.matches("api.example.com", 8443, "GET", "/v1"));
+        assert!(pin.validate_registration().is_ok());
+
+        // Legacy shape: empty methods/path without explicit wildcards
+        // (what an old stored pin deserializes to) denies.
+        let legacy: HostPin = serde_json::from_str(
+            r#"{"host":"api.example.com","port":443,"path_prefixes":[],"methods":[]}"#,
+        )
+        .unwrap();
+        assert!(!legacy.matches("api.example.com", 443, "GET", "/v1"));
+        assert!(legacy.validate_registration().is_err());
+
+        let legacy_mcp: McpPin =
+            serde_json::from_str(r#"{"server_id":"github-mcp","allowed_tools":[]}"#).unwrap();
+        assert!(!legacy_mcp.matches("github-mcp", Some("create_issue")));
+        assert!(legacy_mcp.validate_registration().is_err());
+        assert!(McpPin::server("github-mcp").matches("github-mcp", Some("anything")));
+        let narrowed = McpPin::server("github-mcp").with_tools(vec!["create_issue".into()]);
+        assert!(narrowed.matches("github-mcp", Some("create_issue")));
+        assert!(!narrowed.matches("github-mcp", Some("delete_repo")));
     }
 
 }

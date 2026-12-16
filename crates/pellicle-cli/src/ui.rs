@@ -621,6 +621,8 @@ impl CliError {
                 .with_hint("Run 'pellicle lease list' to see active and past leases."),
             VaultError::NothingToUndo => Self::usage("Nothing to undo in this vault.")
                 .with_hint("Only secret additions/removals and lease revocations can be undone."),
+            VaultError::Invalid(detail) => Self::usage(detail.clone())
+                .with_hint("Fix the highlighted value and re-run; nothing was written."),
             VaultError::Unauthorized => Self::auth("Remote vault rejected the bearer token.")
                 .with_hint("Check --vault-token or PELLICLE_VAULT_TOKEN (admin token required for management commands)."),
             VaultError::Crypto(detail) => Self::auth("Could not decrypt the local vault.")

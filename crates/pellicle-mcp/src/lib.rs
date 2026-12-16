@@ -595,6 +595,23 @@ async fn handle_http_mcp(
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let method = req.method().clone();
     let req_headers = req.headers().clone();
+    // Exactly one valid Host header; the forwarded Host is derived
+    // from the configured upstream, never copied from the client.
+    {
+        let mut hosts = req_headers.get_all(HOST).iter();
+        let first = hosts.next();
+        let duplicate = hosts.next().is_some();
+        let invalid = first.map(|v| v.to_str().is_err()).unwrap_or(false);
+        if duplicate || invalid {
+            return Ok(Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    "{\"error\":\"duplicate or invalid Host header\"}",
+                )))
+                .unwrap());
+        }
+    }
     if let Some(expected) = &state.cfg.client_auth_token {
         let presented = req_headers
             .get("authorization")

@@ -720,6 +720,16 @@ impl VaultBackend for LocalVault {
         &self,
         input: RegisterSecretInput,
     ) -> Result<SecretMetadata, VaultError> {
+        // Pins must be explicit in every dimension: narrowed, or an
+        // explicit wildcard the operator chose. Silently permissive
+        // pins (empty port/methods/path/tools) are rejected here so
+        // no caller, CLI or API, can create one by omission.
+        for pin in &input.pinned_hosts {
+            pin.validate_registration().map_err(VaultError::Invalid)?;
+        }
+        for pin in &input.pinned_mcp_servers {
+            pin.validate_registration().map_err(VaultError::Invalid)?;
+        }
         let placeholder = input
             .placeholder
             .unwrap_or_else(|| generate_placeholder(&input.id));
@@ -909,7 +919,7 @@ mod tests {
             env_var: "OPENAI_API_KEY".into(),
             real_secret: "sk-undo-test".into(),
             placeholder: None,
-            pinned_hosts: vec![HostPin::exact("api.openai.com")],
+            pinned_hosts: vec![HostPin::exact("api.openai.com").with_port(443)],
             pinned_mcp_servers: vec![],
         })
         .await

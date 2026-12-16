@@ -480,6 +480,32 @@ enum SecretAction {
         /// Pin to MCP server id (repeatable)
         #[arg(long = "pin-mcp")]
         pin_mcps: Vec<String>,
+        /// Restrict host pins to this HTTP method (repeatable).
+        /// Without it, host pins allow any method and Pellicle warns.
+        #[arg(long = "pin-method", conflicts_with = "pin_any_method")]
+        pin_methods: Vec<String>,
+        /// Restrict host pins to this path prefix (repeatable, must
+        /// start with /). Without it, host pins allow any path and
+        /// Pellicle warns.
+        #[arg(long = "pin-path", conflicts_with = "pin_any_path")]
+        pin_paths: Vec<String>,
+        /// Restrict MCP pins to this tool name (repeatable). Without
+        /// it, MCP pins allow any tool and Pellicle warns.
+        #[arg(long = "pin-tool", conflicts_with = "pin_any_tool")]
+        pin_tools: Vec<String>,
+        /// Explicitly allow host pins without a port to match any
+        /// port. Without this, --pin-host must include a port.
+        #[arg(long)]
+        pin_any_port: bool,
+        /// Explicitly allow any HTTP method on host pins.
+        #[arg(long)]
+        pin_any_method: bool,
+        /// Explicitly allow any path on host pins.
+        #[arg(long)]
+        pin_any_path: bool,
+        /// Explicitly allow any tool on MCP pins.
+        #[arg(long)]
+        pin_any_tool: bool,
         /// Explicitly allow swapping this secret onto cleartext HTTP
         /// requests to its pins. Default: TLS only.
         #[arg(long)]
@@ -741,17 +767,29 @@ fn open_backend(
 }
 
 fn parse_host_pin(raw: &str) -> Result<HostPin, CliError> {
+    parse_host_pin_with(raw, false)
+}
+
+fn parse_host_pin_with(raw: &str, allow_any_port: bool) -> Result<HostPin, CliError> {
     if let Some((h, p)) = pellicle_core::parse_authority_host_port(raw, 0) {
         let mut pin = HostPin::exact(h);
         if p != 0 {
             pin = pin.with_port(p);
+        } else if allow_any_port {
+            pin = pin.with_any_port();
+        } else {
+            return Err(CliError::usage(format!(
+                "--pin-host '{raw}' has no port. A pin without a port used to match every port; that is now an explicit choice."
+            ))
+            .with_location("--pin-host".to_string())
+            .with_hint("Use 'hostname:port' (e.g. api.openai.com:443), or pass --pin-any-port to allow any port."));
         }
         Ok(pin)
     } else {
         Err(
             CliError::usage(format!("Invalid --pin-host value '{raw}'."))
                 .with_location("--pin-host".to_string())
-                .with_hint("Use 'hostname' or 'hostname:port' without scheme or '@', e.g. api.openai.com:443."),
+                .with_hint("Use 'hostname:port' without scheme or '@', e.g. api.openai.com:443."),
         )
     }
 }
@@ -1062,6 +1100,13 @@ async fn run_cli(
                 secret_stdin,
                 pin_hosts,
                 pin_mcps,
+                pin_methods,
+                pin_paths,
+                pin_tools,
+                pin_any_port,
+                pin_any_method,
+                pin_any_path,
+                pin_any_tool,
                 allow_cleartext,
                 allow_query_swap,
                 allow_body_swap,
@@ -1114,14 +1159,27 @@ async fn run_cli(
                     pin_hosts
                 };
 
+                for path in &pin_paths {
+                    if !path.starts_with('/') {
+                        return Err(CliError::usage(format!(
+                            "--pin-path '{path}' must start with '/'."
+                        )));
+                    }
+                }
                 let parsed_hosts = raw_hosts
                     .iter()
                     .map(|h| {
-                        parse_host_pin(h).map(|mut pin| {
+                        parse_host_pin_with(h, pin_any_port).map(|mut pin| {
                             pin.allow_cleartext = allow_cleartext;
                             pin.allow_query_swap = allow_query_swap;
                             pin.allow_body_swap = allow_body_swap;
                             pin.allow_path_swap = allow_path_swap;
+                            if !pin_methods.is_empty() {
+                                pin = pin.with_methods(pin_methods.clone());
+                            }
+                            if !pin_paths.is_empty() {
+                                pin = pin.with_path_prefixes(pin_paths.clone());
+                            }
                             pin
                         })
                     })
@@ -1132,9 +1190,30 @@ async fn run_cli(
                         let mut pin = McpPin::server(id);
                         pin.allow_cleartext = allow_cleartext;
                         pin.allow_argument_swap = allow_argument_swap;
+                        if !pin_tools.is_empty() {
+                            pin = pin.with_tools(pin_tools.clone());
+                        }
                         pin
                     })
                     .collect();
+                // Loud warnings for every explicit wildcard recorded
+                // on these pins, so permissive is a choice the
+                // operator saw, never a default they missed.
+                if !parsed_hosts.is_empty() {
+                    if pin_any_port {
+                        ui.warn("Pin wildcard: host pins match ANY port (--pin-any-port).");
+                    }
+                    if pin_methods.is_empty() {
+                        ui.warn("Pin wildcard: host pins match ANY method. Narrow with --pin-method.");
+                    }
+                    if pin_paths.is_empty() {
+                        ui.warn("Pin wildcard: host pins match ANY path. Narrow with --pin-path.");
+                    }
+                }
+                if !parsed_mcps.is_empty() && pin_tools.is_empty() {
+                    ui.warn("Pin wildcard: MCP pins match ANY tool on the server. Narrow with --pin-tool.");
+                }
+                let _ = (pin_any_method, pin_any_path, pin_any_tool);
                 if allow_cleartext {
                     ui.warn("Cleartext swap opt-in set: this secret may be sent over plaintext HTTP to its pins.");
                 }
