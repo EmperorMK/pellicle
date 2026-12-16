@@ -1,8 +1,93 @@
 # Pellicle (`pellicle`)
 
+[![CI](https://github.com/EmperorMK/pellicle/actions/workflows/ci.yml/badge.svg)](https://github.com/EmperorMK/pellicle/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Version: 0.1.0](https://img.shields.io/badge/version-0.1.0-blue.svg)](CHANGELOG.md)
+
 Credential proxy & MCP interceptor in Rust. Your `.env` holds only fake placeholder tokens (`pl_ph_*`) so an AI agent does not need to touch a real secret. A Rust HTTP/HTTPS MITM proxy and MCP JSON-RPC interceptor swap the real credential onto the wire at the last millisecond, pinned strictly to the destination host/MCP server and gated by revocable capability leases.
 
 Read the threat model below before relying on this. In local mode Pellicle protects against accidental leakage. It does not isolate a hostile process running as your user. The remote `pellicle-vaultd` deployment is the actual trust boundary.
+
+## Quickstart
+
+Install the static Linux binaries (amd64 and arm64; `pellicle` plus
+the standalone `pellicle-vaultd` for remote deployments) into
+`~/.local/bin`, with SHA-256 verification against the release
+manifest:
+
+```bash
+curl -fsSL https://pellicle.auxlo.xyz/install.sh | sh
+```
+
+The installer goes live with the v0.1.0 release. Pin a version with
+`curl -fsSL https://pellicle.auxlo.xyz/install.sh | sh -s -- 0.1.0`
+(or set `PELLICLE_VERSION`), and add `--no-modify-path` to leave
+your shell profile alone.
+
+Or build from source (Rust 1.100.1, pinned in rust-toolchain.toml):
+
+```bash
+git clone https://github.com/EmperorMK/pellicle
+cd pellicle
+cargo build --release -p pellicle-cli
+# binaries: target/release/pellicle and target/release/pellicle-vaultd
+```
+
+A real first session, captured from the v0.1.0 amd64 binary with a
+throwaway secret (your fingerprint, placeholder, and lease token
+will differ; captured with HOME=/tmp/pellicle-demo). The master key is kept outside the vault directory via
+`PELLICLE_KEY_FILE`, so the local-mode warning about a key sitting
+beside the vault does not fire:
+
+```console
+$ export PELLICLE_KEY_FILE="$HOME/.config/pellicle/master.key"
+$ mkdir -p "$HOME/.config/pellicle"
+$ pellicle --version
+pellicle 0.1.0
+
+$ pellicle init
+✓ Vault ready at .pellicle/vault.enc
+✓ Public Root CA ready at .pellicle/ca.crt
+  CA SHA-256 fingerprint: 37:38:BE:83:FC:4B:18:6A:A1:A1:00:52:18:C2:A4:42:1F:DC:10:FF:6A:29:B4:71:D0:AE:3B:A5:4C:E0:5F:0C
+  Compare this fingerprint out of band before trusting the CA anywhere.
+  Next: add your first secret with pellicle secret add
+
+$ printf 'sk-throwaway-demo-key-0000\n' | pellicle secret add --id openai --env-var OPENAI_API_KEY --secret-stdin --pin-host api.openai.com:443 --pin-method POST --pin-path /v1/
+✓ Registered secret openai (placeholder: pl_ph_openai_ecdca495dea1f44f94e4608ae258cfdb)
+  Next: run pellicle env --out .env.agent to export fake .env tokens, or pellicle lease issue --agent worker --secret openai to grant access.
+
+$ pellicle env --out .env.agent
+✓ Wrote 1 fake placeholder token(s) to .env.agent
+
+$ cat .env.agent
+# Pellicle placeholder .env: safe dummy tokens only, zero real secrets
+OPENAI_API_KEY=pl_ph_openai_ecdca495dea1f44f94e4608ae258cfdb
+
+$ pellicle lease issue --agent worker-1 --secret openai --ttl-secs 3600 --max-uses 100
+✓ Issued capability lease lease_d05211ed9a380d61
+  Agent:   worker-1
+  Secrets: openai
+  Token:   pl_lease_d5220d7cdef525ff3ff2e4d3757b0accbde75cf2c292bcb6
+  Next:    pellicle proxy --lease-token pl_lease_d5220d7cdef525ff3ff2e4d3757b0accbde75cf2c292bcb6
+
+$ pellicle doctor
+Diagnostics for profile default:
+  CHECK                    STATUS   DETAIL
+  ──────────────────────   ──────   ───────────────────────────────────────────────────────────────────────────────────────────────
+  state_dir_permissions    OK       .pellicle mode 700
+  state_dir_permissions    OK       /tmp/pellicle-demo/.config/pellicle mode 700
+  vault_permissions        OK       .pellicle/vault.enc mode 600
+  master_key_permissions   OK       /tmp/pellicle-demo/.config/pellicle/master.key mode 600
+  ca_key_permissions       OK       .pellicle/ca.key mode 600
+  ca_cert_permissions      OK       .pellicle/ca.crt mode 644
+  vault_decryption         OK       1 secret(s), 1 lease(s)
+  ca_fingerprint_sha256    OK       37:38:BE:83:FC:4B:18:6A:A1:A1:00:52:18:C2:A4:42:1F:DC:10:FF:6A:29:B4:71:D0:AE:3B:A5:4C:E0:5F:0C
+  mitm_root_ca             OK       .pellicle/ca.crt
+```
+
+Then start the proxy bound to the lease and run your agent with
+only the placeholder `.env`, the proxy, and the public CA cert (see
+"Using it locally" below).
 
 ## Workspace Layout
 
@@ -12,31 +97,33 @@ Read the threat model below before relying on this. In local mode Pellicle prote
 - `crates/pellicle-mcp`: Stdio (`pellicle mcp-wrap`) and HTTP (`pellicle mcp-http`) JSON-RPC 2.0 MCP interceptors with server/tool pinning, lease gating, and response scrubbing.
 - `crates/pellicle-cli`: `pellicle` CLI and standalone `pellicle-vaultd` daemon binary.
 
-## Quick Start (Local Host)
+## Using it locally
 
 ```bash
 # 1. Initialize encrypted vault (.pellicle/vault.enc) and local MITM Root CA (.pellicle/ca.crt)
-cargo run --bin pellicle -- init
+pellicle init
 
 # 2. Register real secrets pinned strictly to destination hosts / MCP servers
-cargo run --bin pellicle -- secret add \
+pellicle secret add \
   --id openai \
   --env-var OPENAI_API_KEY \
   --secret "sk-live-your-real-key" \
   --pin-host api.openai.com:443
+# (narrow further with --pin-method / --pin-path; the CLI warns
+#  loudly about every wildcard a pin records)
 
 # 3. Generate a fake placeholder .env for the agent
-cargo run --bin pellicle -- env --out .env.agent
+pellicle env --out .env.agent
 
 # 4. Issue a revocable capability lease (TTL + optional max uses)
-cargo run --bin pellicle -- lease issue \
+pellicle lease issue \
   --agent worker-1 \
   --secret openai \
   --ttl-secs 3600 \
   --max-uses 100
 
 # 5. Start the MITM proxy bound to that lease
-cargo run --bin pellicle -- proxy \
+pellicle proxy \
   --listen 127.0.0.1:8800 \
   --lease-token pl_lease_...
 
@@ -45,8 +132,9 @@ cargo run --bin pellicle -- proxy \
 #    SSL_CERT_FILE=.pellicle/ca.crt
 #    source .env.agent
 
-# 7. Revoke the lease live at any moment (takes effect immediately)
-cargo run --bin pellicle -- lease revoke lease_... --reason "prompt injection detected"
+# 7. Revoke the lease live at any moment (takes effect immediately;
+#    asks for confirmation, add -y in scripts)
+pellicle lease revoke lease_... --reason "prompt injection detected"
 ```
 
 ## Remote Vault Deployment (No Vault on Worker Box)
@@ -54,7 +142,7 @@ cargo run --bin pellicle -- lease revoke lease_... --reason "prompt injection de
 Run `pellicle-vaultd` on a separate trusted control box. Tokens must be at least 32 characters, proxy and admin tokens must differ, TLS is required beyond loopback, and one-sided TLS config (cert without key or vice versa) is a hard error. The client likewise refuses `http://` vault URLs beyond loopback.
 
 ```bash
-cargo run --bin pellicle-vaultd -- \
+pellicle-vaultd \
   --listen 0.0.0.0:8900 \
   --proxy-token "$PROXY_TOKEN" \
   --admin-token "$ADMIN_TOKEN" \
