@@ -134,6 +134,22 @@ pub struct HostPin {
     /// TLS, so a pinned secret is never sent in plaintext by accident.
     #[serde(default)]
     pub allow_cleartext: bool,
+    /// Explicit per-pin opt-in to swapping in the URL query string.
+    /// Default false: query strings are logged by servers and proxies,
+    /// so a credential there is a leak waiting to happen. Header swaps
+    /// are the default credential slot.
+    #[serde(default)]
+    pub allow_query_swap: bool,
+    /// Explicit per-pin opt-in to swapping in arbitrary body
+    /// positions. Default false: body swaps only happen in credential
+    /// slots (a credential shaped JSON or form field, or a value that
+    /// is exactly the placeholder).
+    #[serde(default)]
+    pub allow_body_swap: bool,
+    /// Explicit per-pin opt-in to swapping in the URL path. Default
+    /// false, for the same logging reasons as the query string.
+    #[serde(default)]
+    pub allow_path_swap: bool,
 }
 
 impl HostPin {
@@ -144,6 +160,9 @@ impl HostPin {
             path_prefixes: Vec::new(),
             methods: Vec::new(),
             allow_cleartext: false,
+            allow_query_swap: false,
+            allow_body_swap: false,
+            allow_path_swap: false,
         }
     }
 
@@ -205,6 +224,12 @@ pub struct McpPin {
     /// network traffic, and is unaffected.
     #[serde(default)]
     pub allow_cleartext: bool,
+    /// Explicit per-pin opt-in to swapping in arbitrary MCP argument
+    /// positions. Default false: swaps only happen in credential slots
+    /// (a credential shaped argument name, or a value that is exactly
+    /// the placeholder, optionally Bearer prefixed).
+    #[serde(default)]
+    pub allow_argument_swap: bool,
 }
 
 impl McpPin {
@@ -213,6 +238,7 @@ impl McpPin {
             server_id: server_id.into(),
             allowed_tools: Vec::new(),
             allow_cleartext: false,
+            allow_argument_swap: false,
         }
     }
 
@@ -420,6 +446,32 @@ pub struct AuthorizedSwap {
     pub placeholder: String,
     #[serde(with = "zeroizing_serde")]
     pub real_secret: Zeroizing<String>,
+    /// Swap positions the matching pin explicitly opted in to. Header
+    /// swaps (and credential slots in bodies and MCP arguments) are
+    /// always allowed; query, path, and arbitrary body or argument
+    /// positions are not, unless the pin said so at registration.
+    #[serde(default)]
+    pub allow_query_swap: bool,
+    #[serde(default)]
+    pub allow_body_swap: bool,
+    #[serde(default)]
+    pub allow_path_swap: bool,
+    #[serde(default)]
+    pub allow_argument_swap: bool,
+}
+
+impl AuthorizedSwap {
+    pub fn new(secret_id: String, placeholder: String, real_secret: Zeroizing<String>) -> Self {
+        Self {
+            secret_id,
+            placeholder,
+            real_secret,
+            allow_query_swap: false,
+            allow_body_swap: false,
+            allow_path_swap: false,
+            allow_argument_swap: false,
+        }
+    }
 }
 
 impl fmt::Debug for AuthorizedSwap {
@@ -638,8 +690,413 @@ pub fn apply_swaps_to_bytes(input: &[u8], swaps: &[AuthorizedSwap]) -> (Zeroizin
     (out, replacements)
 }
 
-/// Scrubs any occurrences of real secrets (raw or percent-encoded) back into their placeholder
-/// tokens before returning upstream response data to the agent.
+/// True for field or argument names that conventionally carry a
+/// credential: `authorization`, `api_key`, `access_token`, and kin.
+/// Used to decide whether a body or MCP argument position is a
+/// credential slot where swapping is allowed by default.
+pub fn is_credential_slot_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let normalized: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    const MARKERS: &[&str] = &[
+        "authorization",
+        "apikey",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "credential",
+        "privatekey",
+        "auth",
+        "bearer",
+        "cookie",
+        "sessionkey",
+        "clientsecret",
+    ];
+    if MARKERS.iter().any(|m| normalized.contains(m)) {
+        return true;
+    }
+    // A bare "key" field is a credential slot in API bodies
+    // ({"key": "..."}), but "monkey" or "keyboard" are not.
+    normalized == "key" || normalized.ends_with("apikey") || normalized == "xapikey"
+}
+
+/// True when `value` is exactly the placeholder, optionally with a
+/// `Bearer ` prefix: the value itself is the credential slot.
+fn value_is_placeholder_slot(value: &[u8], placeholder: &[u8]) -> bool {
+    let trimmed = trim_ascii(value);
+    if trimmed == placeholder {
+        return true;
+    }
+    if let Some(rest) = strip_ascii_prefix_ci(trimmed, b"bearer ") {
+        return trim_ascii(rest) == placeholder;
+    }
+    false
+}
+
+fn trim_ascii(mut b: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = b.split_first() {
+        if first.is_ascii_whitespace() {
+            b = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = b.split_last() {
+        if last.is_ascii_whitespace() {
+            b = rest;
+        } else {
+            break;
+        }
+    }
+    b
+}
+
+fn strip_ascii_prefix_ci<'a>(b: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    if b.len() >= prefix.len() && b[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&b[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Swaps placeholders in a request body, credential-slot aware.
+///
+/// By default a placeholder is only swapped when it sits in a
+/// credential slot: a JSON string value under a credential shaped key,
+/// a form field with a credential shaped name, a value that is exactly
+/// the placeholder (optionally Bearer prefixed), or an
+/// `Authorization:` style labelled line. A placeholder embedded in
+/// arbitrary prose (a note field, a chat message) is left as the dummy
+/// unless the pin opted in with `allow_body_swap`, in which case every
+/// occurrence is swapped.
+pub fn apply_swaps_to_body(input: &[u8], swaps: &[AuthorizedSwap]) -> (Zeroizing<Vec<u8>>, usize) {
+    if swaps.is_empty() || input.is_empty() {
+        return (Zeroizing::new(input.to_vec()), 0);
+    }
+    let unrestricted: Vec<AuthorizedSwap> = swaps
+        .iter()
+        .filter(|s| s.allow_body_swap)
+        .cloned()
+        .collect();
+    let (mut current, mut total) = apply_swaps_to_bytes(input, &unrestricted);
+    let restricted: Vec<&AuthorizedSwap> =
+        swaps.iter().filter(|s| !s.allow_body_swap).collect();
+    if restricted.is_empty() {
+        return (current, total);
+    }
+    // JSON string pairs and form fields, scanned over the bytes. This
+    // is deliberately conservative: it only ever swaps inside a value
+    // span whose key is credential shaped or whose whole value is the
+    // placeholder, so a miss leaves the dummy on the wire (fail safe),
+    // never the real secret in a new place.
+    for swap in restricted {
+        let (next, count) = swap_in_credential_slots(&current, swap);
+        current = Zeroizing::new(next);
+        total += count;
+    }
+    (current, total)
+}
+
+fn swap_in_credential_slots(input: &[u8], swap: &AuthorizedSwap) -> (Vec<u8>, usize) {
+    let ph = swap.placeholder.as_bytes();
+    let mut out = Vec::with_capacity(input.len());
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < input.len() {
+        if i + ph.len() <= input.len() && &input[i..i + ph.len()] == ph {
+            if placeholder_in_credential_slot(input, i, ph) {
+                out.extend_from_slice(swap.real_secret.as_bytes());
+                count += 1;
+            } else {
+                out.extend_from_slice(ph);
+            }
+            i += ph.len();
+        } else {
+            out.push(input[i]);
+            i += 1;
+        }
+    }
+    (out, count)
+}
+
+/// Decides whether the placeholder occurrence at `pos` is in a
+/// credential slot, by looking at the enclosing JSON string, form
+/// field, or labelled line.
+fn placeholder_in_credential_slot(input: &[u8], pos: usize, ph: &[u8]) -> bool {
+    // Form field or labelled line: scan back to the previous field or
+    // line boundary, then look for `name=` or `name:` before pos.
+    let mut boundary = pos;
+    while boundary > 0 {
+        let c = input[boundary - 1];
+        if c == b'&' || c == b'\n' || c == b';' || c == b',' || c == b'{' || c == b'[' {
+            break;
+        }
+        boundary -= 1;
+    }
+    let before = &input[boundary..pos];
+    // JSON: "key" : "value...<ph>..." . Find the opening quote of the
+    // value string, then the key string before the colon.
+    if let Some(slot) = json_value_slot(input, pos, ph) {
+        return slot;
+    }
+    if let Some(eq) = before.iter().rposition(|&c| c == b'=') {
+        let name = trim_ascii(&before[..eq]);
+        let name = name.rsplit(|&c| c == b'"' || c == b'\'' || c == b' ').next().unwrap_or(name);
+        if let Ok(name) = std::str::from_utf8(name) {
+            if is_credential_slot_name(name) {
+                return true;
+            }
+        }
+        // Whole form value is exactly the placeholder.
+        let value_start = boundary + eq + 1;
+        let mut value_end = pos + ph.len();
+        while value_end < input.len()
+            && !matches!(input[value_end], b'&' | b'\n' | b'\r' | b';' | b'"' | b'\'')
+        {
+            value_end += 1;
+        }
+        if value_is_placeholder_slot(&input[value_start..value_end], ph) {
+            return true;
+        }
+    }
+    if let Some(colon) = before.iter().rposition(|&c| c == b':') {
+        let name = trim_ascii(&before[..colon]);
+        let name = name
+            .rsplit(|&c| c == b'"' || c == b'\'' || c == b' ' || c == b'{')
+            .next()
+            .unwrap_or(name);
+        if let Ok(name) = std::str::from_utf8(name) {
+            if is_credential_slot_name(name) {
+                return true;
+            }
+        }
+    }
+    // The whole body (or line) is exactly the placeholder.
+    let line_start = input[..pos]
+        .iter()
+        .rposition(|&c| c == b'\n')
+        .map(|p| p + 1)
+        .unwrap_or(0);
+    let line_end = input[pos..]
+        .iter()
+        .position(|&c| c == b'\n')
+        .map(|p| pos + p)
+        .unwrap_or(input.len());
+    value_is_placeholder_slot(&input[line_start..line_end], ph)
+}
+
+/// If the placeholder at `pos` is inside a JSON string value, returns
+/// whether that value is a credential slot. Returns None when the
+/// occurrence is not recognizably inside a JSON string pair.
+fn json_value_slot(input: &[u8], pos: usize, ph: &[u8]) -> Option<bool> {
+    // Walk back to the opening quote of the enclosing string,
+    // skipping escaped quotes. Bail out at structural characters that
+    // cannot appear unescaped inside a JSON string value context we
+    // care about.
+    let mut i = pos;
+    let value_quote = loop {
+        if i == 0 {
+            return None;
+        }
+        i -= 1;
+        match input[i] {
+            b'"' => {
+                // Count preceding backslashes: odd means escaped.
+                let mut backslashes = 0;
+                let mut j = i;
+                while j > 0 && input[j - 1] == b'\\' {
+                    backslashes += 1;
+                    j -= 1;
+                }
+                if backslashes % 2 == 0 {
+                    break i;
+                }
+            }
+            b'\n' | b'\r' => return None,
+            _ => {}
+        }
+        if pos - i > 8192 {
+            return None;
+        }
+    };
+    // Find the closing quote of the value.
+    let mut k = pos + ph.len();
+    let value_end = loop {
+        if k >= input.len() {
+            return None;
+        }
+        match input[k] {
+            b'\\' => k += 2,
+            b'"' => break k,
+            b'\n' | b'\r' => return None,
+            _ => k += 1,
+        }
+        if k - pos > 8192 {
+            return None;
+        }
+    };
+    let value = &input[value_quote + 1..value_end];
+    if value_is_placeholder_slot(value, ph) {
+        return Some(true);
+    }
+    // Before the value quote there should be `:` and a key string.
+    let mut i = value_quote;
+    while i > 0 && input[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    if i == 0 || input[i - 1] != b':' {
+        // A bare string in an array or at top level: only an exact
+        // placeholder value (handled above) is a credential slot.
+        return Some(false);
+    }
+    i -= 1;
+    while i > 0 && input[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    if i == 0 || input[i - 1] != b'"' {
+        return Some(false);
+    }
+    let key_end = i - 1;
+    let mut j = key_end;
+    let key_start = loop {
+        if j == 0 {
+            return Some(false);
+        }
+        j -= 1;
+        if input[j] == b'"' {
+            let mut backslashes = 0;
+            let mut t = j;
+            while t > 0 && input[t - 1] == b'\\' {
+                backslashes += 1;
+                t -= 1;
+            }
+            if backslashes % 2 == 0 {
+                break j + 1;
+            }
+        }
+        if key_end - j > 256 {
+            return Some(false);
+        }
+    };
+    match std::str::from_utf8(&input[key_start..key_end]) {
+        Ok(key) => Some(is_credential_slot_name(key)),
+        Err(_) => Some(false),
+    }
+}
+
+fn base64_encode(data: &[u8], url_safe: bool, padding: bool) -> String {
+    const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let table = if url_safe { URL } else { STD };
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0] as u32,
+            *chunk.get(1).unwrap_or(&0) as u32,
+            *chunk.get(2).unwrap_or(&0) as u32,
+        ];
+        let n = (b[0] << 16) | (b[1] << 8) | b[2];
+        out.push(table[(n >> 18) as usize & 63] as char);
+        out.push(table[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(table[(n >> 6) as usize & 63] as char);
+        } else if padding {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(table[n as usize & 63] as char);
+        } else if padding {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn percent_encode(data: &[u8], space_plus: bool, upper_hex: bool) -> String {
+    let mut out = String::new();
+    for &byte in data {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            b' ' if space_plus => out.push('+'),
+            b'*' if space_plus => out.push('*'),
+            _ => {
+                if upper_hex {
+                    out.push_str(&format!("%{byte:02X}"));
+                } else {
+                    out.push_str(&format!("%{byte:02x}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn json_escaped(secret: &str, escape_slash: bool, unicode_escape_all: bool) -> String {
+    let mut out = String::new();
+    for ch in secret.chars() {
+        if unicode_escape_all && (ch as u32) < 0x10000 {
+            out.push_str(&format!("\\u{:04x}", ch as u32));
+            continue;
+        }
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '/' if escape_slash => out.push_str("\\/"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Every encoded form of a secret that scrubbing recognizes: raw,
+/// base64 (standard and URL safe, with and without padding), hex
+/// (lower and upper), percent-encoded and form-urlencoded (upper and
+/// lower hex), and JSON-escaped. Sorted longest first so a longer
+/// encoding is never partially eaten by a shorter one.
+///
+/// This cannot cover every transformation: base64 of a larger string
+/// containing the secret at an unknown offset, a secret split across
+/// chunks or fields, reversed or otherwise re-encoded forms, and
+/// selective percent-encoding beyond the common encoder outputs are
+/// not recognized. The README states this limit plainly.
+pub fn secret_scrub_variants(secret: &str) -> Vec<String> {
+    let bytes = secret.as_bytes();
+    let mut variants = vec![
+        secret.to_string(),
+        base64_encode(bytes, false, true),
+        base64_encode(bytes, false, false),
+        base64_encode(bytes, true, true),
+        base64_encode(bytes, true, false),
+        hex::encode(bytes),
+        hex::encode_upper(bytes),
+        percent_encode(bytes, false, true),
+        percent_encode(bytes, false, false),
+        percent_encode(bytes, true, true),
+        percent_encode(bytes, true, false),
+        json_escaped(secret, false, false),
+        json_escaped(secret, true, false),
+        json_escaped(secret, false, true),
+    ];
+    variants.retain(|v| !v.is_empty());
+    variants.sort_by(|a, b| b.len().cmp(&a.len()));
+    variants.dedup();
+    variants
+}
+
+/// Scrubs occurrences of real secrets, in raw or commonly encoded
+/// form (see `secret_scrub_variants`), back into their placeholder
+/// tokens before returning upstream data to the agent.
 pub fn scrub_secrets_in_bytes(input: &[u8], swaps: &[AuthorizedSwap]) -> (Vec<u8>, usize) {
     if swaps.is_empty() || input.is_empty() {
         return (input.to_vec(), 0);
@@ -647,27 +1104,96 @@ pub fn scrub_secrets_in_bytes(input: &[u8], swaps: &[AuthorizedSwap]) -> (Vec<u8
     let mut current = input.to_vec();
     let mut total = 0usize;
     for swap in swaps {
-        let real = swap.real_secret.as_bytes();
-        if real.is_empty() {
+        if swap.real_secret.is_empty() {
             continue;
         }
-        let (next, count) = replace_subslice(&current, real, swap.placeholder.as_bytes());
-        current = next;
-        total += count;
-
-        // Also scrub URL-encoded variant of the secret if present
-        let url_encoded: String = url::form_urlencoded::byte_serialize(real).collect();
-        if url_encoded.as_bytes() != real {
-            let (next_enc, count_enc) = replace_subslice(
-                &current,
-                url_encoded.as_bytes(),
-                swap.placeholder.as_bytes(),
-            );
-            current = next_enc;
-            total += count_enc;
+        for variant in secret_scrub_variants(&swap.real_secret) {
+            // A variant identical to the placeholder would loop the
+            // replacement into itself; that only happens if the real
+            // secret equals its placeholder, which registration must
+            // never allow, but guard anyway.
+            if variant == swap.placeholder {
+                continue;
+            }
+            let (next, count) =
+                replace_subslice(&current, variant.as_bytes(), swap.placeholder.as_bytes());
+            current = next;
+            total += count;
         }
     }
     (current, total)
+}
+
+/// Bounded, TTL-limited memory of recently swapped secrets, so a
+/// secret echoed back on a later request (or an unsolicited MCP
+/// notification, or child stderr) is still scrubbed even when that
+/// message carries no swap of its own.
+///
+/// The tradeoff is explicit: real secrets stay in process memory for
+/// up to the TTL after their last swap, bounded by entry count. The
+/// defaults (64 secrets, 15 minutes) keep that window small while
+/// covering realistic echo delays.
+#[derive(Debug)]
+pub struct ScrubCache {
+    entries: Vec<(AuthorizedSwap, u64)>,
+    max_entries: usize,
+    ttl_secs: u64,
+}
+
+impl Default for ScrubCache {
+    fn default() -> Self {
+        Self::new(64, 15 * 60)
+    }
+}
+
+impl ScrubCache {
+    pub fn new(max_entries: usize, ttl_secs: u64) -> Self {
+        Self {
+            entries: Vec::new(),
+            max_entries: max_entries.max(1),
+            ttl_secs,
+        }
+    }
+
+    pub fn record(&mut self, swaps: &[AuthorizedSwap]) {
+        self.record_at(swaps, now_unix_secs());
+    }
+
+    pub fn record_at(&mut self, swaps: &[AuthorizedSwap], now: u64) {
+        self.prune(now);
+        for swap in swaps {
+            self.entries
+                .retain(|(existing, _)| existing.placeholder != swap.placeholder);
+            self.entries.push((swap.clone(), now.saturating_add(self.ttl_secs)));
+        }
+        while self.entries.len() > self.max_entries {
+            self.entries.remove(0);
+        }
+    }
+
+    fn prune(&mut self, now: u64) {
+        self.entries.retain(|(_, expiry)| *expiry > now);
+    }
+
+    /// Live swaps for scrubbing, pruning expired entries first.
+    pub fn snapshot(&mut self) -> Vec<AuthorizedSwap> {
+        self.snapshot_at(now_unix_secs())
+    }
+
+    pub fn snapshot_at(&mut self, now: u64) -> Vec<AuthorizedSwap> {
+        self.prune(now);
+        self.entries.iter().map(|(s, _)| s.clone()).collect()
+    }
+
+    pub fn is_empty(&mut self) -> bool {
+        self.prune(now_unix_secs());
+        self.entries.is_empty()
+    }
+
+    pub fn scrub(&mut self, input: &[u8]) -> (Vec<u8>, usize) {
+        let swaps = self.snapshot();
+        scrub_secrets_in_bytes(input, &swaps)
+    }
 }
 
 fn replace_subslice(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> (Vec<u8>, usize) {
@@ -711,11 +1237,11 @@ mod tests {
 
     #[test]
     fn placeholder_scan_swap_and_response_scrub() {
-        let swap = AuthorizedSwap {
-            secret_id: "openai".into(),
-            placeholder: "pl_ph_openai_deadbeef".into(),
-            real_secret: Zeroizing::new("sk-live-supersecret-123".into()),
-        };
+        let swap = AuthorizedSwap::new(
+            "openai".into(),
+            "pl_ph_openai_deadbeef".into(),
+            Zeroizing::new("sk-live-supersecret-123".into()),
+        );
         let wire_in = b"Authorization: Bearer pl_ph_openai_deadbeef\r\n";
         let hits = find_placeholders_in_bytes(wire_in);
         assert_eq!(hits, vec!["pl_ph_openai_deadbeef"]);
@@ -757,4 +1283,108 @@ mod tests {
         lease.revoked = true;
         assert_eq!(lease.check_active(150), Err(LeaseDenialReason::Revoked));
     }
+    fn test_swap(secret: &str) -> AuthorizedSwap {
+        AuthorizedSwap::new(
+            "openai".into(),
+            "pl_ph_openai_deadbeef".into(),
+            Zeroizing::new(secret.into()),
+        )
+    }
+
+    #[test]
+    fn scrub_covers_common_encodings() {
+        // Secret chosen so encodings differ from raw: slash, plus,
+        // space, quote, and a length needing base64 padding.
+        let secret = "sk/a+b c\"d";
+        let swap = test_swap(secret);
+        let variants = secret_scrub_variants(secret);
+        // raw, b64 std/url padded/unpadded, hex lower/upper,
+        // percent upper/lower, form upper/lower, json escaped,
+        // json slash escaped, json unicode escaped.
+        assert!(variants.len() >= 10, "variants: {variants:?}");
+        for variant in &variants {
+            let echo = format!("{{\"echo\":\"{variant}\"}}");
+            let (scrubbed, hits) = scrub_secrets_in_bytes(echo.as_bytes(), &[swap.clone()]);
+            assert_eq!(hits, 1, "variant {variant} not scrubbed");
+            assert_eq!(
+                scrubbed.as_slice(),
+                b"{\"echo\":\"pl_ph_openai_deadbeef\"}",
+                "variant {variant}"
+            );
+        }
+        // Spot check exact encodings an upstream would produce.
+        assert!(variants.iter().any(|v| v == "c2svYStiIGMiZA=="));
+        assert!(variants.iter().any(|v| v == "c2svYStiIGMiZA"));
+        assert!(variants.iter().any(|v| v == &hex::encode(secret)));
+        assert!(variants.iter().any(|v| v == "sk%2Fa%2Bb%20c%22d"));
+        assert!(variants.iter().any(|v| v == "sk%2fa%2bb+c%22d"));
+        assert!(variants.iter().any(|v| v == "sk/a+b c\\\"d"));
+    }
+
+    #[test]
+    fn body_swap_only_in_credential_slots_by_default() {
+        let swap = test_swap("sk-live-secret");
+        let ph = "pl_ph_openai_deadbeef";
+        let cases: &[(&str, bool)] = &[
+            // JSON credential fields swap.
+            (r#"{"api_key":"PH"}"#, true),
+            (r#"{"Authorization":"Bearer PH"}"#, true),
+            (r#"{"nested":{"access_token":"PH"}}"#, true),
+            // Exact placeholder value swaps under any key.
+            (r#"{"value":"PH"}"#, true),
+            (r#"{"value":"Bearer PH"}"#, true),
+            // Arbitrary prose does not swap.
+            (r#"{"note":"my key is PH please use it"}"#, false),
+            (r#"{"message":"PH"}"#, true),
+            // Form fields.
+            ("api_key=PH&x=1", true),
+            ("note=the+key+is+PH+ok&x=1", false),
+            ("token=Bearer PH", true),
+            // Labelled line.
+            ("Authorization: Bearer PH", true),
+            ("just some text PH here", false),
+            // Whole body is the placeholder.
+            ("PH", true),
+        ];
+        for (template, should_swap) in cases {
+            let body = template.replace("PH", ph);
+            let (out, count) = apply_swaps_to_body(body.as_bytes(), &[swap.clone()]);
+            if *should_swap {
+                assert_eq!(count, 1, "expected swap in {body}");
+                assert!(
+                    String::from_utf8_lossy(&out).contains("sk-live-secret"),
+                    "expected secret in {body}"
+                );
+            } else {
+                assert_eq!(count, 0, "expected no swap in {body}");
+                assert_eq!(out.as_slice(), body.as_bytes());
+            }
+        }
+        // Opt-in swaps everywhere.
+        let mut opted = swap.clone();
+        opted.allow_body_swap = true;
+        let (out, count) =
+            apply_swaps_to_body(br#"{"note":"my key is pl_ph_openai_deadbeef ok"}"#, &[opted]);
+        assert_eq!(count, 1);
+        assert!(String::from_utf8_lossy(&out).contains("sk-live-secret"));
+    }
+
+    #[test]
+    fn scrub_cache_is_bounded_and_expires() {
+        let mut cache = ScrubCache::new(2, 60);
+        let a = test_swap("secret-a");
+        let mut b = test_swap("secret-b");
+        b.placeholder = "pl_ph_b".into();
+        let mut c = test_swap("secret-c");
+        c.placeholder = "pl_ph_c".into();
+        cache.record_at(&[a, b], 1000);
+        assert_eq!(cache.snapshot_at(1000).len(), 2);
+        cache.record_at(&[c], 1001);
+        let snap = cache.snapshot_at(1001);
+        assert_eq!(snap.len(), 2);
+        assert!(!snap.iter().any(|s| s.placeholder == "pl_ph_openai_deadbeef"));
+        // After the TTL everything is forgotten.
+        assert!(cache.snapshot_at(2000).is_empty());
+    }
+
 }

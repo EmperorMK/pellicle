@@ -1,9 +1,10 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use pellicle_core::{
-    apply_swaps_to_bytes, find_placeholders_in_bytes, install_pq_provider, now_unix_secs,
-    sanitize_child_env, scrub_secrets_in_bytes, AuditEvent, AuditEventKind, AuthorizedSwap,
-    DenialReason, ExfilMode, LeaseFailureMode, ResolveRequest, TargetContext, VaultBackend,
+    apply_swaps_to_bytes, find_placeholders_in_bytes, install_pq_provider,
+    is_credential_slot_name, now_unix_secs, sanitize_child_env, scrub_secrets_in_bytes,
+    AuditEvent, AuditEventKind, AuthorizedSwap, DenialReason, ExfilMode, LeaseFailureMode,
+    ResolveRequest, ScrubCache, TargetContext, VaultBackend,
 };
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use http::{Request, Response, StatusCode};
@@ -91,25 +92,53 @@ fn collect_placeholders_from_json(val: &Value, out: &mut Vec<String>) {
     }
 }
 
-fn swap_json_strings(val: &mut Value, swaps: &[AuthorizedSwap]) {
+/// Swaps placeholders in MCP params, credential-slot aware: a string
+/// value swaps when its key is credential shaped (`token`,
+/// `authorization`, ...), when the value is exactly the placeholder
+/// (optionally Bearer prefixed), or when the pin opted in to arbitrary
+/// argument positions. A placeholder embedded in arbitrary prose (a
+/// note or message argument) stays the dummy.
+fn swap_json_strings(val: &mut Value, swaps: &[AuthorizedSwap], key_context: Option<&str>) {
     if swaps.is_empty() {
         return;
     }
     match val {
         Value::String(s) => {
-            let (replaced, count) = apply_swaps_to_bytes(s.as_bytes(), swaps);
+            let allowed: Vec<AuthorizedSwap> = swaps
+                .iter()
+                .filter(|swap| {
+                    if swap.allow_argument_swap {
+                        return true;
+                    }
+                    if key_context.map(is_credential_slot_name).unwrap_or(false) {
+                        return true;
+                    }
+                    let trimmed = s.trim();
+                    trimmed == swap.placeholder
+                        || trimmed
+                            .strip_prefix("Bearer ")
+                            .or_else(|| trimmed.strip_prefix("bearer "))
+                            .map(|rest| rest.trim() == swap.placeholder)
+                            .unwrap_or(false)
+                })
+                .cloned()
+                .collect();
+            if allowed.is_empty() {
+                return;
+            }
+            let (replaced, count) = apply_swaps_to_bytes(s.as_bytes(), &allowed);
             if count > 0 {
                 *s = String::from_utf8_lossy(&replaced).into_owned();
             }
         }
         Value::Array(arr) => {
             for item in arr {
-                swap_json_strings(item, swaps);
+                swap_json_strings(item, swaps, key_context);
             }
         }
         Value::Object(map) => {
-            for (_, v) in map.iter_mut() {
-                swap_json_strings(v, swaps);
+            for (key, v) in map.iter_mut() {
+                swap_json_strings(v, swaps, Some(key.as_str()));
             }
         }
         _ => {}
@@ -135,8 +164,15 @@ fn scrub_json_strings(val: &mut Value, swaps: &[AuthorizedSwap]) -> usize {
             }
         }
         Value::Object(map) => {
-            for (_, v) in map.iter_mut() {
-                hits += scrub_json_strings(v, swaps);
+            // Keys are scrubbed too: a secret echoed as a JSON object
+            // key is still a leak.
+            let old = std::mem::take(map);
+            for (key, mut v) in old {
+                hits += scrub_json_strings(&mut v, swaps);
+                let (scrubbed_key, key_hits) = scrub_secrets_in_bytes(key.as_bytes(), swaps);
+                hits += key_hits;
+                let new_key = String::from_utf8_lossy(&scrubbed_key).into_owned();
+                map.insert(new_key, v);
             }
         }
         _ => {}
@@ -266,7 +302,7 @@ pub async fn intercept_mcp_request(
 
     if !decision.swaps.is_empty() {
         if let Some(params) = msg.get_mut("params") {
-            swap_json_strings(params, &decision.swaps);
+            swap_json_strings(params, &decision.swaps, None);
         }
     }
 
@@ -321,7 +357,8 @@ where
     let agent_out = Arc::new(Mutex::new(agent_out));
     let pending_swaps: Arc<Mutex<HashMap<String, Vec<AuthorizedSwap>>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    let recent_swaps: Arc<Mutex<Vec<AuthorizedSwap>>> = Arc::new(Mutex::new(Vec::new()));
+    let recent_swaps: Arc<std::sync::Mutex<ScrubCache>> =
+        Arc::new(std::sync::Mutex::new(ScrubCache::default()));
 
     let vault_c2s = vault.clone();
     let cfg_c2s = cfg.clone();
@@ -352,12 +389,7 @@ where
                                 .await
                                 .insert(id_val.to_string(), swaps.clone());
                         }
-                        let mut recent = recent_c2s.lock().await;
-                        for s in swaps {
-                            if !recent.iter().any(|r| r.placeholder == s.placeholder) {
-                                recent.push(s);
-                            }
-                        }
+                        recent_c2s.lock().unwrap().record(&swaps);
                     }
                     let encoded = serde_json::to_string(&payload).unwrap_or_default();
                     if srv_in.write_all(encoded.as_bytes()).await.is_err()
@@ -410,7 +442,7 @@ where
                 Vec::new()
             };
             if swaps_for_msg.is_empty() {
-                swaps_for_msg = recent_swaps.lock().await.clone();
+                swaps_for_msg = recent_swaps.lock().unwrap().snapshot();
             }
 
             let scrubbed =
@@ -524,6 +556,7 @@ pub async fn start_http_mcp_proxy(
         cfg,
         upstream_url: url,
         tls_connector,
+        scrub_cache: std::sync::Mutex::new(ScrubCache::default()),
     });
 
     loop {
@@ -553,6 +586,7 @@ struct HttpMcpState {
     cfg: McpInterceptorConfig,
     upstream_url: Url,
     tls_connector: TlsConnector,
+    scrub_cache: std::sync::Mutex<ScrubCache>,
 }
 
 async fn handle_http_mcp(
@@ -665,6 +699,7 @@ async fn handle_http_mcp(
             // leaked to the MCP upstream.
             if name == HOST
                 || name == CONTENT_LENGTH
+                || name.as_str() == "accept-encoding"
                 || name.as_str() == "x-pellicle-lease"
                 || name.as_str() == "x-pellicle-proxy-auth"
                 || (state.cfg.client_auth_token.is_some()
@@ -677,6 +712,11 @@ async fn handle_http_mcp(
         h.insert(
             HOST,
             http::HeaderValue::from_str(&format!("{host}:{port}")).unwrap(),
+        );
+        // Identity only: a compressed MCP response cannot be scrubbed.
+        h.insert(
+            "accept-encoding",
+            http::HeaderValue::from_static("identity"),
         );
         h.insert(
             CONTENT_LENGTH,
@@ -723,22 +763,43 @@ async fn handle_http_mcp(
         sender.send_request(out_req).await.unwrap()
     };
 
+    if !active_swaps.is_empty() {
+        state.scrub_cache.lock().unwrap().record(&active_swaps);
+    }
+    let scrub_swaps = state.scrub_cache.lock().unwrap().snapshot();
     let status = resp.status();
     let resp_headers = resp.headers().clone();
+    if !scrub_swaps.is_empty() {
+        if let Some(encoding) = resp_headers
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok())
+        {
+            let encoding = encoding.trim().to_ascii_lowercase();
+            if !encoding.is_empty() && encoding != "identity" {
+                return Ok(Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from(
+                        "{\"error\":\"upstream MCP returned a compressed response that cannot be scrubbed; refusing to forward it\"}",
+                    )))
+                    .unwrap());
+            }
+        }
+    }
     let resp_body = resp.into_body().collect().await.unwrap().to_bytes();
 
-    let final_body = if !active_swaps.is_empty() {
+    let final_body = if !scrub_swaps.is_empty() {
         if let Ok(json_resp) = serde_json::from_slice::<Value>(&resp_body) {
             let scrubbed = scrub_mcp_response(
                 state.vault.as_ref(),
                 &state.cfg.server_id,
                 json_resp,
-                &active_swaps,
+                &scrub_swaps,
             )
             .await;
             Bytes::from(serde_json::to_vec(&scrubbed).unwrap_or_default())
         } else {
-            let (scrubbed, _) = scrub_secrets_in_bytes(&resp_body, &active_swaps);
+            let (scrubbed, _) = scrub_secrets_in_bytes(&resp_body, &scrub_swaps);
             Bytes::from(scrubbed)
         }
     } else {
@@ -752,7 +813,10 @@ async fn handle_http_mcp(
             if name == CONTENT_LENGTH {
                 continue;
             }
-            h.append(name.clone(), val.clone());
+            let (scrubbed_val, _) = scrub_secrets_in_bytes(val.as_bytes(), &scrub_swaps);
+            if let Ok(hv) = http::HeaderValue::from_bytes(&scrubbed_val) {
+                h.append(name.clone(), hv);
+            }
         }
         h.insert(
             CONTENT_LENGTH,

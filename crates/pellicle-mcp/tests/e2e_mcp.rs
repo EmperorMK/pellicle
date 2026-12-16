@@ -30,6 +30,7 @@ async fn e2e_stdio_mcp_pinning_swap_and_scrub() {
                 allowed_tools: vec!["create_issue".into()],
                 // The HTTP MCP e2e upstream is cleartext loopback.
                 allow_cleartext: true,
+                allow_argument_swap: false,
             }],
         })
         .await

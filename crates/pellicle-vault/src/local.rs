@@ -414,6 +414,11 @@ impl VaultBackend for LocalVault {
                 Mismatch,
                 CleartextDenied,
             }
+            // Swap position opt-ins from the pins that match and
+            // allow this transport. Union: each pin is operator
+            // configuration for this destination, so if one matching
+            // pin opted in to query swaps, the operator opted in.
+            let mut swap_flags = (false, false, false, false);
             let pin_outcome = match &req.target {
                 TargetContext::Http {
                     host,
@@ -429,6 +434,9 @@ impl VaultBackend for LocalVault {
                             matched = true;
                             if !cleartext || pin.allow_cleartext {
                                 allowed = true;
+                                swap_flags.0 |= pin.allow_query_swap;
+                                swap_flags.1 |= pin.allow_body_swap;
+                                swap_flags.2 |= pin.allow_path_swap;
                             }
                         }
                     }
@@ -453,6 +461,7 @@ impl VaultBackend for LocalVault {
                             matched = true;
                             if !cleartext || pin.allow_cleartext {
                                 allowed = true;
+                                swap_flags.3 |= pin.allow_argument_swap;
                             }
                         }
                     }
@@ -554,11 +563,16 @@ impl VaultBackend for LocalVault {
 
             match lease_check {
                 Ok(()) => {
-                    swaps.push(AuthorizedSwap {
-                        secret_id: secret.id.clone(),
-                        placeholder: ph.clone(),
-                        real_secret: secret.real_secret.clone(),
-                    });
+                    let mut swap = AuthorizedSwap::new(
+                        secret.id.clone(),
+                        ph.clone(),
+                        secret.real_secret.clone(),
+                    );
+                    swap.allow_query_swap = swap_flags.0;
+                    swap.allow_body_swap = swap_flags.1;
+                    swap.allow_path_swap = swap_flags.2;
+                    swap.allow_argument_swap = swap_flags.3;
+                    swaps.push(swap);
                 }
                 Err(reason) => {
                     denied.push(DeniedPlaceholder {

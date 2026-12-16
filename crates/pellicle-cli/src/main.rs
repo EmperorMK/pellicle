@@ -484,6 +484,23 @@ enum SecretAction {
         /// requests to its pins. Default: TLS only.
         #[arg(long)]
         allow_cleartext: bool,
+        /// Explicitly allow swapping this secret in URL query strings
+        /// to its host pins. Default: headers and credential slots
+        /// only; query strings are logged everywhere.
+        #[arg(long)]
+        allow_query_swap: bool,
+        /// Explicitly allow swapping this secret in arbitrary request
+        /// body positions. Default: credential slots only.
+        #[arg(long)]
+        allow_body_swap: bool,
+        /// Explicitly allow swapping this secret in URL paths to its
+        /// host pins. Default: off, paths are logged like queries.
+        #[arg(long)]
+        allow_path_swap: bool,
+        /// Explicitly allow swapping this secret in arbitrary MCP
+        /// argument positions. Default: credential slots only.
+        #[arg(long)]
+        allow_argument_swap: bool,
     },
     /// List registered secret metadata (never prints real secrets)
     #[command(visible_alias = "ls")]
@@ -1046,6 +1063,10 @@ async fn run_cli(
                 pin_hosts,
                 pin_mcps,
                 allow_cleartext,
+                allow_query_swap,
+                allow_body_swap,
+                allow_path_swap,
+                allow_argument_swap,
             } => {
                 let id = match id {
                     Some(v) => v,
@@ -1095,18 +1116,39 @@ async fn run_cli(
 
                 let parsed_hosts = raw_hosts
                     .iter()
-                    .map(|h| parse_host_pin(h).map(|pin| pin.with_allow_cleartext(allow_cleartext)))
+                    .map(|h| {
+                        parse_host_pin(h).map(|mut pin| {
+                            pin.allow_cleartext = allow_cleartext;
+                            pin.allow_query_swap = allow_query_swap;
+                            pin.allow_body_swap = allow_body_swap;
+                            pin.allow_path_swap = allow_path_swap;
+                            pin
+                        })
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 let parsed_mcps: Vec<McpPin> = pin_mcps
                     .into_iter()
                     .map(|id| {
                         let mut pin = McpPin::server(id);
                         pin.allow_cleartext = allow_cleartext;
+                        pin.allow_argument_swap = allow_argument_swap;
                         pin
                     })
                     .collect();
                 if allow_cleartext {
                     ui.warn("Cleartext swap opt-in set: this secret may be sent over plaintext HTTP to its pins.");
+                }
+                if allow_query_swap {
+                    ui.warn("Query swap opt-in set: this secret may appear in URL query strings, which servers and proxies log.");
+                }
+                if allow_path_swap {
+                    ui.warn("Path swap opt-in set: this secret may appear in URL paths, which servers and proxies log.");
+                }
+                if allow_body_swap {
+                    ui.warn("Body swap opt-in set: this secret may be swapped in arbitrary request body positions, not just credential slots.");
+                }
+                if allow_argument_swap {
+                    ui.warn("Argument swap opt-in set: this secret may be swapped in arbitrary MCP argument positions, not just credential slots.");
                 }
 
                 if parsed_hosts.is_empty() && parsed_mcps.is_empty() {

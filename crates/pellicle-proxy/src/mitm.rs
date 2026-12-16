@@ -2,10 +2,10 @@ use crate::ca::CertificateAuthority;
 use anyhow::Result;
 use bytes::Bytes;
 use pellicle_core::{
-    apply_swaps_to_bytes, find_placeholders_in_bytes, install_pq_provider, normalize_host, now_unix_secs,
-    parse_authority_host_port, scrub_secrets_in_bytes, AuditEvent, AuditEventKind,
-    AuthorizedSwap, DenialReason, ExfilMode, LeaseFailureMode, ResolveRequest, TargetContext,
-    VaultBackend,
+    apply_swaps_to_body, apply_swaps_to_bytes, find_placeholders_in_bytes, install_pq_provider,
+    normalize_host, now_unix_secs, parse_authority_host_port, scrub_secrets_in_bytes, AuditEvent,
+    AuditEventKind, AuthorizedSwap, DenialReason, ExfilMode, LeaseFailureMode, ResolveRequest,
+    ScrubCache, TargetContext, VaultBackend,
 };
 use http::header::{CONTENT_LENGTH, HOST, PROXY_AUTHORIZATION, TRANSFER_ENCODING};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
@@ -16,7 +16,7 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use std::io::BufReader;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{error, info, warn};
@@ -273,6 +273,10 @@ struct ProxyState {
     ca: Arc<CertificateAuthority>,
     tls_connector: TlsConnector,
     config: ProxyConfig,
+    /// Recently swapped secrets, for scrubbing echoes that arrive on
+    /// a later request carrying no swap of their own. Bounded count
+    /// and TTL; see pellicle_core::ScrubCache.
+    scrub_cache: Mutex<ScrubCache>,
 }
 
 fn build_upstream_tls_connector(custom_ca_pem: Option<&[u8]>) -> Result<TlsConnector> {
@@ -307,6 +311,7 @@ pub async fn start_mitm_proxy(
         ca,
         tls_connector,
         config,
+        scrub_cache: Mutex::new(ScrubCache::default()),
     });
 
     loop {
@@ -354,6 +359,7 @@ pub async fn start_transparent_proxy(
         ca,
         tls_connector,
         config,
+        scrub_cache: Mutex::new(ScrubCache::default()),
     });
 
     loop {
@@ -840,9 +846,37 @@ async fn forward_and_swap(
         }
     }
 
-    // Last-millisecond wire swap into Zeroizing buffers
-    let (swapped_path_bytes, _) = apply_swaps_to_bytes(path_and_query.as_bytes(), &active_swaps);
-    let swapped_path_str = String::from_utf8_lossy(&swapped_path_bytes).to_string();
+    // Remember swapped secrets for scrubbing later echoes, then do
+    // the last-millisecond wire swap into Zeroizing buffers.
+    // Position aware: headers always swap; the URL path and query
+    // only swap when the pin opted in (they are logged everywhere);
+    // the body only swaps in credential slots unless the pin opted
+    // in to arbitrary body positions. A placeholder in a position
+    // that is not allowed stays the dummy string on the wire.
+    if !active_swaps.is_empty() {
+        state.scrub_cache.lock().unwrap().record(&active_swaps);
+    }
+    let (raw_path, raw_query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_and_query.as_str(), None),
+    };
+    let path_swaps: Vec<AuthorizedSwap> = active_swaps
+        .iter()
+        .filter(|s| s.allow_path_swap)
+        .cloned()
+        .collect();
+    let (swapped_path_bytes, _) = apply_swaps_to_bytes(raw_path.as_bytes(), &path_swaps);
+    let mut swapped_path_str = String::from_utf8_lossy(&swapped_path_bytes).into_owned();
+    if let Some(query) = raw_query {
+        let query_swaps: Vec<AuthorizedSwap> = active_swaps
+            .iter()
+            .filter(|s| s.allow_query_swap)
+            .cloned()
+            .collect();
+        let (swapped_query, _) = apply_swaps_to_bytes(query.as_bytes(), &query_swaps);
+        swapped_path_str.push('?');
+        swapped_path_str.push_str(&String::from_utf8_lossy(&swapped_query));
+    }
     let uri: Uri = match swapped_path_str.parse() {
         Ok(u) => u,
         Err(e) => {
@@ -853,16 +887,20 @@ async fn forward_and_swap(
         }
     };
 
-    let (swapped_body, _) = apply_swaps_to_bytes(&body_bytes, &active_swaps);
+    let (swapped_body, _) = apply_swaps_to_body(&body_bytes, &active_swaps);
     let mut out_headers = HeaderMap::new();
     for (name, val) in orig_headers.iter() {
         // Always strip proxy/lease control headers and hop-by-hop framing headers we recompute
         if name == LEASE_HEADER
             || name == PROXY_AUTHORIZATION
             || name.as_str().eq_ignore_ascii_case("proxy-connection")
+            || name.as_str().eq_ignore_ascii_case("accept-encoding")
             || name == CONTENT_LENGTH
             || name == TRANSFER_ENCODING
         {
+            // Accept-Encoding is stripped and replaced with identity
+            // below: a compressed response body cannot be scrubbed,
+            // so the upstream must not compress it.
             continue;
         }
         let (swapped_val, _) = apply_swaps_to_bytes(val.as_bytes(), &active_swaps);
@@ -879,6 +917,10 @@ async fn forward_and_swap(
         }
     }
 
+    out_headers.insert(
+        "accept-encoding",
+        HeaderValue::from_static("identity"),
+    );
     if !out_headers.contains_key(HOST) {
         let host_val = if (is_tls && dest_port == 443) || (!is_tls && dest_port == 80) {
             dest_host.clone()
@@ -1037,9 +1079,34 @@ async fn forward_and_swap(
         }
     };
 
-    // Response path: scrub any leaked real secret back to placeholder
+    // Response path: scrub any leaked real secret back to placeholder.
+    // Scrub against every recently swapped secret, not just this
+    // request's swaps: an upstream can echo a credential on a later,
+    // unrelated response.
+    let scrub_swaps = state.scrub_cache.lock().unwrap().snapshot();
     let status = upstream_resp.status();
     let resp_headers = upstream_resp.headers().clone();
+    if !scrub_swaps.is_empty() {
+        if let Some(encoding) = resp_headers
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok())
+        {
+            let encoding = encoding.trim().to_ascii_lowercase();
+            if !encoding.is_empty() && encoding != "identity" {
+                // We asked for identity; an upstream that compresses
+                // anyway gives us a body we cannot scrub. Fail closed
+                // rather than forward a body that may contain an
+                // encoded echo of a real secret.
+                warn!(
+                    "upstream {dest_host}:{dest_port} returned content-encoding {encoding} despite identity request; refusing to forward unscrubbable response"
+                );
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    "Pellicle: upstream returned a compressed response that cannot be scrubbed for leaked credentials; refusing to forward it",
+                );
+            }
+        }
+    }
     let resp_bytes = match upstream_resp.into_body().collect().await {
         Ok(b) => b.to_bytes(),
         Err(e) => {
@@ -1050,13 +1117,13 @@ async fn forward_and_swap(
         }
     };
 
-    let (scrubbed_body, mut scrub_hits) = scrub_secrets_in_bytes(&resp_bytes, &active_swaps);
+    let (scrubbed_body, mut scrub_hits) = scrub_secrets_in_bytes(&resp_bytes, &scrub_swaps);
     let mut final_headers = HeaderMap::new();
     for (name, val) in resp_headers.iter() {
         if name == CONTENT_LENGTH || name == TRANSFER_ENCODING {
             continue;
         }
-        let (scrubbed_hdr, hdr_hits) = scrub_secrets_in_bytes(val.as_bytes(), &active_swaps);
+        let (scrubbed_hdr, hdr_hits) = scrub_secrets_in_bytes(val.as_bytes(), &scrub_swaps);
         scrub_hits += hdr_hits;
         if let Ok(hv) = HeaderValue::from_bytes(&scrubbed_hdr) {
             final_headers.append(HeaderName::from(name), hv);
@@ -1072,7 +1139,7 @@ async fn forward_and_swap(
             .record_audit(AuditEvent {
                 timestamp: now_unix_secs(),
                 kind: AuditEventKind::ResponseScrubbed,
-                secret_id: active_swaps.first().map(|s| s.secret_id.clone()),
+                secret_id: scrub_swaps.first().map(|s| s.secret_id.clone()),
                 lease_id: None,
                 agent_id: None,
                 destination: format!("{}:{}", dest_host, dest_port),

