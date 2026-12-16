@@ -54,12 +54,11 @@ async fn fixture(allow_cleartext: bool, mut config: ProxyConfig) -> Fixture {
             env_var: "SVC_KEY".into(),
             real_secret: "real-svc-secret".into(),
             placeholder: None,
-            pinned_hosts: vec![
-                HostPin::exact("127.0.0.1")
-                    .with_port(upstream_addr.port())
-                    .with_allow_cleartext(allow_cleartext),
-            ],
+            pinned_hosts: vec![HostPin::exact("127.0.0.1")
+                .with_port(upstream_addr.port())
+                .with_allow_cleartext(allow_cleartext)],
             pinned_mcp_servers: vec![],
+            replace: false,
         })
         .await
         .unwrap();
@@ -71,6 +70,7 @@ async fn fixture(allow_cleartext: bool, mut config: ProxyConfig) -> Fixture {
             allowed_mcp_tools: None,
             ttl_secs: 600,
             max_uses: None,
+            allow_wildcard_secrets: false,
         })
         .await
         .unwrap();
@@ -123,7 +123,11 @@ async fn plain_proxy_get(
 }
 
 fn status(resp: &str) -> u16 {
-    resp.split_whitespace().nth(1).unwrap_or("0").parse().unwrap_or(0)
+    resp.split_whitespace()
+        .nth(1)
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0)
 }
 
 #[tokio::test]

@@ -1,7 +1,6 @@
 use async_trait::async_trait;
 use rand::RngCore;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -651,7 +650,6 @@ pub struct SecretMetadata {
     pub id: String,
     pub env_var: String,
     pub placeholder: String,
-    pub secret_sha256_prefix: String,
     pub pinned_hosts: Vec<HostPin>,
     pub pinned_mcp_servers: Vec<McpPin>,
     pub created_at: u64,
@@ -659,14 +657,12 @@ pub struct SecretMetadata {
 
 impl From<&SecretRecord> for SecretMetadata {
     fn from(r: &SecretRecord) -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(r.real_secret.as_bytes());
-        let digest = hex::encode(hasher.finalize());
+        // No hash of the real secret: an unsalted hash prefix is an
+        // offline guessing oracle for low-entropy credentials.
         Self {
             id: r.id.clone(),
             env_var: r.env_var.clone(),
             placeholder: r.placeholder.clone(),
-            secret_sha256_prefix: digest[..12].to_string(),
             pinned_hosts: r.pinned_hosts.clone(),
             pinned_mcp_servers: r.pinned_mcp_servers.clone(),
             created_at: r.created_at,
@@ -674,7 +670,7 @@ impl From<&SecretRecord> for SecretMetadata {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CapabilityLease {
     pub lease_id: String,
     pub lease_token: String,
@@ -696,6 +692,34 @@ pub struct CapabilityLease {
     pub revoked_at: Option<u64>,
     #[serde(default)]
     pub revoked_reason: Option<String>,
+    /// Uses counted per secret. `max_uses` applies to each secret in
+    /// scope, not to requests. `uses` remains the total.
+    #[serde(default)]
+    pub uses_by_secret: BTreeMap<String, u64>,
+    /// Denied resolve attempts attributed to this lease, visible in
+    /// listings and audit so probing is rate-visible, not silent.
+    #[serde(default)]
+    pub denied_attempts: u64,
+}
+
+impl fmt::Debug for CapabilityLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CapabilityLease")
+            .field("lease_id", &self.lease_id)
+            .field("lease_token", &"[REDACTED]")
+            .field("agent_id", &self.agent_id)
+            .field("secret_ids", &self.secret_ids)
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("allowed_mcp_tools", &self.allowed_mcp_tools)
+            .field("issued_at", &self.issued_at)
+            .field("expires_at", &self.expires_at)
+            .field("max_uses", &self.max_uses)
+            .field("uses", &self.uses)
+            .field("uses_by_secret", &self.uses_by_secret)
+            .field("denied_attempts", &self.denied_attempts)
+            .field("revoked", &self.revoked)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -719,8 +743,30 @@ impl CapabilityLease {
         if now >= self.expires_at {
             return Err(LeaseDenialReason::Expired);
         }
+        // max_uses is per secret; see check_secret_use.
+        Ok(())
+    }
+
+    /// Effective recorded uses of one secret. Leases issued before
+    /// per-secret counting have only the request total; that total
+    /// is the conservative count for every secret until per-secret
+    /// counts are materialized at resolve time.
+    pub fn secret_uses(&self, secret_id: &str) -> u64 {
+        match self.uses_by_secret.get(secret_id) {
+            Some(count) => *count,
+            None => {
+                if self.uses_by_secret.is_empty() {
+                    self.uses
+                } else {
+                    self.uses_by_secret.get("*").copied().unwrap_or(0)
+                }
+            }
+        }
+    }
+
+    pub fn check_secret_use(&self, secret_id: &str) -> Result<(), LeaseDenialReason> {
         if let Some(max) = self.max_uses {
-            if self.uses >= max {
+            if self.secret_uses(secret_id) >= max {
                 return Err(LeaseDenialReason::MaxUsesExceeded);
             }
         }
@@ -795,11 +841,24 @@ pub enum TargetContext {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ResolveRequest {
     pub placeholders: Vec<String>,
     pub target: TargetContext,
     pub lease_token: Option<String>,
+}
+
+impl fmt::Debug for ResolveRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolveRequest")
+            .field("placeholders", &self.placeholders)
+            .field("target", &self.target)
+            .field(
+                "lease_token",
+                &self.lease_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -951,7 +1010,7 @@ pub enum VaultError {
     Transport(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RegisterSecretInput {
     pub id: String,
     pub env_var: String,
@@ -962,6 +1021,25 @@ pub struct RegisterSecretInput {
     pub pinned_hosts: Vec<HostPin>,
     #[serde(default)]
     pub pinned_mcp_servers: Vec<McpPin>,
+    /// Explicitly replace an existing secret with the same id.
+    /// Without this, registering an existing id is an error, never
+    /// a silent overwrite.
+    #[serde(default)]
+    pub replace: bool,
+}
+
+impl fmt::Debug for RegisterSecretInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegisterSecretInput")
+            .field("id", &self.id)
+            .field("env_var", &self.env_var)
+            .field("real_secret", &"[REDACTED]")
+            .field("placeholder", &self.placeholder)
+            .field("pinned_hosts", &self.pinned_hosts)
+            .field("pinned_mcp_servers", &self.pinned_mcp_servers)
+            .field("replace", &self.replace)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -975,6 +1053,130 @@ pub struct IssueLeaseInput {
     pub ttl_secs: u64,
     #[serde(default)]
     pub max_uses: Option<u64>,
+    /// Explicitly allow a wildcard (`*`) secret scope. Without
+    /// this, a wildcard lease is rejected at issuance.
+    #[serde(default)]
+    pub allow_wildcard_secrets: bool,
+}
+
+/// Registration and lease input validation, shared by every caller
+/// (CLI, vaultd API, in-process) so no path can register a secret
+/// or lease the others would reject.
+pub mod validate {
+    pub const MAX_SECRET_BYTES: usize = 16 * 1024;
+    pub const MAX_TTL_SECS: u64 = 366 * 24 * 3600;
+
+    fn no_control(value: &str) -> bool {
+        value.chars().all(|c| !c.is_control() || c == '\t')
+    }
+
+    pub fn secret_id(id: &str) -> Result<(), String> {
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            || id == "*"
+        {
+            return Err(format!(
+                "secret id '{id}' is invalid: use 1 to 128 letters, digits, '-', '_' or '.'"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn env_var(name: &str) -> Result<(), String> {
+        let first_ok = name
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphabetic() || c == '_')
+            .unwrap_or(false);
+        if !first_ok
+            || name.len() > 128
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(format!(
+                "env var name '{name}' is invalid: use [A-Za-z_][A-Za-z0-9_]*, at most 128 characters"
+            ));
+        }
+        Ok(())
+    }
+
+    /// A real secret must be safe in an HTTP header or MCP argument:
+    /// no CR, LF, NUL, or other control characters (tab excepted).
+    /// That rejects multiline PEM-style values; register the
+    /// single-line credential the API actually expects.
+    pub fn real_secret(secret: &str) -> Result<(), String> {
+        if secret.is_empty() {
+            return Err("real secret must not be empty".into());
+        }
+        if secret.len() > MAX_SECRET_BYTES {
+            return Err(format!("real secret exceeds {MAX_SECRET_BYTES} bytes"));
+        }
+        if secret.contains(['\r', '\n', '\0']) || !no_control(secret) {
+            return Err(
+                "real secret contains CR, LF, NUL, or control characters; header-unsafe secrets are rejected"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn placeholder(value: &str) -> Result<(), String> {
+        let Some(rest) = value.strip_prefix(crate::PLACEHOLDER_PREFIX) else {
+            return Err(format!(
+                "placeholder must start with '{}'",
+                crate::PLACEHOLDER_PREFIX
+            ));
+        };
+        if rest.len() < 8
+            || value.len() > 256
+            || !rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return Err(
+                "placeholder is invalid: use pl_ph_ followed by 8 or more letters, digits, '-' or '_'"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn agent_id(id: &str) -> Result<(), String> {
+        if id.trim().is_empty() || id.len() > 128 || !no_control(id) {
+            return Err("agent id must be 1 to 128 non-control characters".into());
+        }
+        Ok(())
+    }
+
+    pub fn label(kind: &str, value: &str) -> Result<(), String> {
+        if value.trim().is_empty() || value.len() > 256 || !no_control(value) {
+            return Err(format!(
+                "{kind} '{value}' is invalid: use 1 to 256 non-control characters"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn ttl(ttl_secs: u64) -> Result<(), String> {
+        if ttl_secs == 0 {
+            return Err("lease ttl must be greater than zero; a zero TTL lease is rejected".into());
+        }
+        if ttl_secs > MAX_TTL_SECS {
+            return Err(format!(
+                "lease ttl exceeds {MAX_TTL_SECS} seconds (366 days)"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn max_uses(max_uses: Option<u64>) -> Result<(), String> {
+        if max_uses == Some(0) {
+            return Err("max_uses must be greater than zero when set".into());
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -1010,6 +1212,10 @@ pub trait VaultBackend: Send + Sync {
     async fn record_audit(&self, event: AuditEvent) -> Result<(), VaultError>;
 
     async fn undo_last_action(&self) -> Result<UndoResult, VaultError>;
+
+    /// Purges retained undo entries, including deleted secret
+    /// plaintext kept for restore. Returns how many were dropped.
+    async fn purge_undo(&self) -> Result<usize, VaultError>;
 
     /// Liveness and credential scope check that works with the
     /// least-privilege proxy token: no admin endpoint, no audit read.
@@ -1706,15 +1912,22 @@ mod tests {
             revoked: false,
             revoked_at: None,
             revoked_reason: None,
+            uses_by_secret: BTreeMap::new(),
+            denied_attempts: 0,
         };
         assert_eq!(lease.check_active(150), Ok(()));
         assert_eq!(lease.check_active(200), Err(LeaseDenialReason::Expired));
 
+        // max_uses is per secret: the legacy total counts until
+        // per-secret counts exist, then each secret is independent.
         lease.uses = 2;
         assert_eq!(
-            lease.check_active(150),
+            lease.check_secret_use("openai"),
             Err(LeaseDenialReason::MaxUsesExceeded)
         );
+        lease.uses_by_secret.insert("openai".into(), 2);
+        lease.uses_by_secret.insert("github".into(), 0);
+        assert_eq!(lease.check_secret_use("github"), Ok(()));
 
         lease.uses = 0;
         lease.revoked = true;

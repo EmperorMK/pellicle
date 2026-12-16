@@ -203,8 +203,14 @@ enum Commands {
         action: LeaseAction,
     },
 
-    /// Reverse the last secret addition/removal or lease revocation
-    Undo,
+    /// Reverse the last secret addition/removal or lease revocation.
+    /// Undo history is bounded (20 entries, 7 days) because deleted
+    /// secrets are retained for restore; --purge drops it all now.
+    Undo {
+        /// Purge retained undo history instead of undoing
+        #[arg(long)]
+        purge: bool,
+    },
 
     /// View recent security audit events
     #[command(visible_alias = "logs")]
@@ -527,12 +533,21 @@ enum SecretAction {
         id: Option<String>,
         #[arg(long)]
         env_var: Option<String>,
-        /// Real secret value (prefer omitting on TTY for hidden prompt, or use --secret-stdin)
-        #[arg(long)]
+        /// Real secret value. Discouraged: argv is visible in shell
+        /// history and process listings. Prefer the hidden prompt,
+        /// --secret-stdin, or --secret-file.
+        #[arg(long, conflicts_with_all = ["secret_stdin", "secret_file"])]
         secret: Option<String>,
         /// Read real secret from stdin (avoids shell history exposure)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "secret_file")]
         secret_stdin: bool,
+        /// Read real secret from a file (mode 0600 recommended)
+        #[arg(long)]
+        secret_file: Option<PathBuf>,
+        /// Replace an existing secret with the same id. Without
+        /// this, adding an existing id is an error.
+        #[arg(long)]
+        replace: bool,
         /// Pin to host[:port] (repeatable, e.g. --pin-host api.openai.com:443)
         #[arg(long = "pin-host")]
         pin_hosts: Vec<String>,
@@ -613,12 +628,21 @@ enum LeaseAction {
         mcp_tools: Vec<String>,
         #[arg(long, default_value_t = 3600)]
         ttl_secs: u64,
+        /// Maximum uses per secret in scope (not per request)
         #[arg(long)]
         max_uses: Option<u64>,
+        /// Explicitly allow a wildcard '*' secret scope
+        #[arg(long)]
+        allow_wildcard_secrets: bool,
     },
-    /// List capability leases and their status
+    /// List capability leases and their status (tokens redacted
+    /// unless --show-tokens)
     #[command(visible_alias = "ls")]
-    List,
+    List {
+        /// Show lease tokens in full. Default: redacted.
+        #[arg(long)]
+        show_tokens: bool,
+    },
     /// Revoke an active capability lease immediately
     #[command(visible_alias = "kill")]
     Revoke {
@@ -1435,6 +1459,8 @@ async fn run_cli(
                 env_var,
                 secret,
                 secret_stdin,
+                secret_file,
+                replace,
                 pin_hosts,
                 pin_mcps,
                 pin_methods,
@@ -1466,7 +1492,18 @@ async fn run_cli(
                     Some(v) => v,
                     None => ui.prompt_text("Environment variable name", Some(&default_env))?,
                 };
-                let real_secret = if secret_stdin {
+                if secret.is_some() {
+                    ui.warn("--secret puts the credential in argv, visible in shell history and process listings. Prefer the hidden prompt, --secret-stdin, or --secret-file.");
+                }
+                let real_secret = if let Some(path) = &secret_file {
+                    let content = fs::read_to_string(path).map_err(|e| {
+                        CliError::runtime(format!(
+                            "Failed reading secret file {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                    content.trim_end_matches(['\r', '\n']).to_string()
+                } else if secret_stdin {
                     let mut buf = String::new();
                     io::stdin()
                         .read_to_string(&mut buf)
@@ -1593,6 +1630,7 @@ async fn run_cli(
                         placeholder: None,
                         pinned_hosts: parsed_hosts,
                         pinned_mcp_servers: parsed_mcps,
+                        replace,
                     })
                     .await
                     .map_err(CliError::from_vault_error)?;
@@ -1756,6 +1794,7 @@ async fn run_cli(
                     mcp_tools,
                     ttl_secs,
                     max_uses,
+                    allow_wildcard_secrets,
                 } => {
                     let agent = match agent {
                         Some(a) => a,
@@ -1814,6 +1853,7 @@ async fn run_cli(
                             },
                             ttl_secs,
                             max_uses,
+                            allow_wildcard_secrets,
                         })
                         .await
                         .map_err(CliError::from_vault_error)?;
@@ -1837,11 +1877,16 @@ async fn run_cli(
                         ));
                     }
                 }
-                LeaseAction::List => {
-                    let leases = vault
+                LeaseAction::List { show_tokens } => {
+                    let mut leases = vault
                         .list_leases()
                         .await
                         .map_err(CliError::from_vault_error)?;
+                    if !show_tokens {
+                        for lease in &mut leases {
+                            lease.lease_token = "redacted".to_string();
+                        }
+                    }
                     if matches!(ui.format, OutputFormat::Json | OutputFormat::Yaml) {
                         ui.print_structured(&leases)?;
                     } else if leases.is_empty() {
@@ -1871,10 +1916,14 @@ async fn run_cli(
                                     l.secret_ids.join(", "),
                                     status,
                                     budget,
+                                    l.denied_attempts.to_string(),
                                 ]
                             })
                             .collect();
-                        ui.print_table(&["LEASE ID", "AGENT", "SECRETS", "STATUS", "USES"], &rows);
+                        ui.print_table(
+                            &["LEASE ID", "AGENT", "SECRETS", "STATUS", "USES", "DENIED"],
+                            &rows,
+                        );
                     }
                 }
                 LeaseAction::Revoke { lease_id, reason } => {
@@ -1907,7 +1956,22 @@ async fn run_cli(
                 }
             }
         }
-        Commands::Undo => {
+        Commands::Undo { purge } => {
+            if purge {
+                if ui.dry_run {
+                    ui.info(&format!(
+                        "{} Would purge retained undo history.",
+                        ui.cyan("[dry-run]")
+                    ));
+                    return Ok(());
+                }
+                let purged = vault
+                    .purge_undo()
+                    .await
+                    .map_err(CliError::from_vault_error)?;
+                ui.success(&format!("Purged {purged} retained undo entr(ies)."));
+                return Ok(());
+            }
             if ui.dry_run {
                 ui.info(&format!(
                     "{} Would revert the most recent reversible vault action.",
@@ -2545,6 +2609,7 @@ async fn run_quickstart(
                     placeholder: None,
                     pinned_hosts: vec![host_pin],
                     pinned_mcp_servers: vec![],
+                    replace: false,
                 })
                 .await
                 .map_err(CliError::from_vault_error)?;
@@ -2556,6 +2621,7 @@ async fn run_quickstart(
                     allowed_mcp_tools: None,
                     ttl_secs: 3600,
                     max_uses: Some(100),
+                    allow_wildcard_secrets: false,
                 })
                 .await
                 .map_err(CliError::from_vault_error)?;
@@ -2606,6 +2672,7 @@ async fn run_tutorial(ui: &Ui) -> Result<(), CliError> {
             placeholder: None,
             pinned_hosts: vec![HostPin::exact("api.openai.com").with_port(443)],
             pinned_mcp_servers: vec![],
+            replace: false,
         })
         .await
         .map_err(CliError::from_vault_error)?;
@@ -2617,6 +2684,7 @@ async fn run_tutorial(ui: &Ui) -> Result<(), CliError> {
             allowed_mcp_tools: None,
             ttl_secs: 300,
             max_uses: Some(5),
+            allow_wildcard_secrets: false,
         })
         .await
         .map_err(CliError::from_vault_error)?;

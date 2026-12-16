@@ -168,6 +168,36 @@ can read, including local Pellicle state. It does not isolate a hostile
 same-user process. The name is kept for compatibility; treat it as
 egress shaping.
 
+## Registration and leases
+
+Registering a secret id that already exists is an error unless
+`--replace` is passed; placeholders and env var names must be
+unique across secrets. Secret values with CR, LF, NUL, or other
+control characters are rejected, as are invalid secret ids and env
+var names. Do not pass secrets in argv (`--secret`): argv is
+visible in shell history and process listings. Use the hidden
+prompt, `--secret-stdin`, or `--secret-file` instead.
+
+Leases reject a zero TTL, a zero `max_uses`, unknown secret ids,
+and a wildcard `*` scope unless `--allow-wildcard-secrets` is
+passed explicitly. `max_uses` counts per secret, not per request:
+one request swapping two secrets counts once against each, and an
+exhausted secret does not block the others. Denied attempts are
+counted on the lease and shown in `pellicle lease list`, which
+redacts lease tokens unless `--show-tokens` is passed. Secret
+metadata carries no hash of the real secret.
+
+The sealed vault envelope is version 2, bound by AEAD additional
+data to its purpose and a monotonic generation, with a keyed
+generation sidecar (`vault.enc.generation`) that detects a
+rolled-back vault file. Version 1 vaults open and upgrade
+automatically. Deleting the sidecar defeats rollback detection,
+so treat it as part of the vault state.
+
+Undo history retains deleted secrets for restore, bounded to 20
+entries and 7 days. `pellicle undo --purge` drops retained undo
+history immediately, including deleted secret plaintext.
+
 ## Limits and streaming
 
 Every surface is bounded so a hostile or broken peer cannot grow

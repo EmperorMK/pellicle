@@ -49,6 +49,16 @@ impl Default for VaultServerConfig {
     }
 }
 
+impl std::fmt::Debug for VaultServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultServerConfig")
+            .field("proxy_token", &"[REDACTED]")
+            .field("admin_token", &"[REDACTED]")
+            .field("tls", &self.tls_cert_pem.is_some())
+            .finish()
+    }
+}
+
 pub const MIN_VAULT_TOKEN_LEN: usize = 32;
 
 /// Fail-closed validation, run before serving and available to CLIs so
@@ -335,6 +345,14 @@ async fn handle_vault_http(
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let show_tokens = req
+        .uri()
+        .query()
+        .map(|q| {
+            q.split('&')
+                .any(|kv| kv == "show_tokens=1" || kv == "show_tokens=true")
+        })
+        .unwrap_or(false);
     if let Err(e) = check_header_limits(
         req.headers()
             .iter()
@@ -509,6 +527,10 @@ async fn handle_vault_http(
             };
             match vault.register_secret(input).await {
                 Ok(meta) => Ok(json_response(StatusCode::CREATED, &meta)),
+                Err(VaultError::SecretAlreadyExists(m)) => {
+                    Ok(err_response(StatusCode::CONFLICT, m))
+                }
+                Err(VaultError::Invalid(m)) => Ok(err_response(StatusCode::BAD_REQUEST, m)),
                 Err(e) => Ok(err_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     e.to_string(),
@@ -530,7 +552,16 @@ async fn handle_vault_http(
             }
         }
         (Method::GET, "/v1/leases") => match vault.list_leases().await {
-            Ok(list) => Ok(json_response(StatusCode::OK, &list)),
+            Ok(mut list) => {
+                // Tokens are redacted by default even for admin
+                // callers; showing them is explicit.
+                if !show_tokens {
+                    for lease in &mut list {
+                        lease.lease_token = "redacted".to_string();
+                    }
+                }
+                Ok(json_response(StatusCode::OK, &list))
+            }
             Err(e) => Ok(err_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 e.to_string(),
@@ -548,6 +579,7 @@ async fn handle_vault_http(
             };
             match vault.issue_lease(input).await {
                 Ok(lease) => Ok(json_response(StatusCode::CREATED, &lease)),
+                Err(VaultError::Invalid(m)) => Ok(err_response(StatusCode::BAD_REQUEST, m)),
                 Err(e) => Ok(err_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     e.to_string(),
@@ -583,6 +615,16 @@ async fn handle_vault_http(
         },
         (Method::GET, "/v1/audit") => match vault.list_audit(200).await {
             Ok(events) => Ok(json_response(StatusCode::OK, &events)),
+            Err(e) => Ok(err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                e.to_string(),
+            )),
+        },
+        (Method::POST, "/v1/undo/purge") => match vault.purge_undo().await {
+            Ok(purged) => Ok(json_response(
+                StatusCode::OK,
+                &serde_json::json!({"purged": purged}),
+            )),
             Err(e) => Ok(err_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 e.to_string(),

@@ -22,6 +22,7 @@ async fn mcp_argument_slots_and_encoded_scrub() {
             placeholder: None,
             pinned_hosts: vec![],
             pinned_mcp_servers: vec![pin],
+            replace: false,
         })
         .await
         .unwrap();
@@ -33,6 +34,7 @@ async fn mcp_argument_slots_and_encoded_scrub() {
             allowed_mcp_tools: None,
             ttl_secs: 600,
             max_uses: None,
+            allow_wildcard_secrets: false,
         })
         .await
         .unwrap();
@@ -130,19 +132,18 @@ async fn non_json_stdout_dropped_and_stderr_scrubbed() {
     drop(agent_write);
     // Server prints a banner with a credential, then valid JSON-RPC.
     srv_write
-        .write_all(b"starting with key sk-banner-secret\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+        .write_all(
+            b"starting with key sk-banner-secret\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n",
+        )
         .await
         .unwrap();
     srv_write.flush().await.unwrap();
     let mut agent_lines = BufReader::new(agent_read).lines();
-    let first = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        agent_lines.next_line(),
-    )
-    .await
-    .unwrap()
-    .unwrap()
-    .unwrap();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), agent_lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(
         first.contains("\"result\""),
         "non-JSON banner must be dropped, got: {first}"

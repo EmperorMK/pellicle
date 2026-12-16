@@ -49,6 +49,25 @@ pub struct McpInterceptorConfig {
     pub upstream_cleartext: bool,
 }
 
+impl std::fmt::Debug for McpInterceptorConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpInterceptorConfig")
+            .field("server_id", &self.server_id)
+            .field(
+                "lease_token",
+                &self.lease_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("exfil_mode", &self.exfil_mode)
+            .field("lease_failure_mode", &self.lease_failure_mode)
+            .field(
+                "client_auth_token",
+                &self.client_auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("upstream_cleartext", &self.upstream_cleartext)
+            .finish()
+    }
+}
+
 impl Default for McpInterceptorConfig {
     fn default() -> Self {
         Self {

@@ -53,6 +53,26 @@ pub struct ProxyConfig {
     pub allow_private_ips: bool,
 }
 
+impl std::fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyConfig")
+            .field(
+                "default_lease_token",
+                &self.default_lease_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("exfil_mode", &self.exfil_mode)
+            .field("lease_failure_mode", &self.lease_failure_mode)
+            .field(
+                "client_auth_token",
+                &self.client_auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("allowed_client_ips", &self.allowed_client_ips)
+            .field("allowed_destinations", &self.allowed_destinations)
+            .field("allow_private_ips", &self.allow_private_ips)
+            .finish()
+    }
+}
+
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {

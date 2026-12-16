@@ -18,6 +18,15 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
+impl std::fmt::Debug for RemoteVaultClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteVaultClient")
+            .field("base_url", &self.base_url)
+            .field("auth_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
 pub struct RemoteVaultClient {
     base_url: Url,
     auth_token: String,
@@ -220,7 +229,7 @@ impl VaultBackend for RemoteVaultClient {
     }
 
     async fn list_leases(&self) -> Result<Vec<CapabilityLease>, VaultError> {
-        self.request_json::<(), _>(Method::GET, "/v1/leases", None)
+        self.request_json::<(), _>(Method::GET, "/v1/leases?show_tokens=1", None)
             .await
     }
 
@@ -278,6 +287,13 @@ impl VaultBackend for RemoteVaultClient {
     async fn undo_last_action(&self) -> Result<UndoResult, VaultError> {
         self.request_json::<(), _>(Method::POST, "/v1/undo", None)
             .await
+    }
+
+    async fn purge_undo(&self) -> Result<usize, VaultError> {
+        let value: serde_json::Value = self
+            .request_json::<(), _>(Method::POST, "/v1/undo/purge", None)
+            .await?;
+        Ok(value.get("purged").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
     }
 
     async fn health_check(&self) -> Result<String, VaultError> {

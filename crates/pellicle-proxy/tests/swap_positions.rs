@@ -63,9 +63,8 @@ async fn spawn_upstream() -> (u16, Arc<Mutex<Vec<Captured>>>) {
                     }
                     buf.extend_from_slice(&chunk[..n]);
                 }
-                let body =
-                    String::from_utf8_lossy(&buf[header_end..header_end + content_length])
-                        .into_owned();
+                let body = String::from_utf8_lossy(&buf[header_end..header_end + content_length])
+                    .into_owned();
                 captured.lock().unwrap().push(Captured {
                     request_line: head.lines().next().unwrap_or("").to_string(),
                     headers: head.clone(),
@@ -94,11 +93,7 @@ async fn raw_proxy_request(proxy_port: u16, request: &str) -> String {
     let mut out = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            stream.read(&mut chunk),
-        )
-        .await
+        match tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk)).await
         {
             Ok(Ok(0)) | Err(_) => break,
             Ok(Ok(n)) => {
@@ -133,6 +128,7 @@ async fn swap_positions_and_stateful_scrubbing() {
             placeholder: None,
             pinned_hosts: vec![pin],
             pinned_mcp_servers: vec![],
+            replace: false,
         })
         .await
         .unwrap();
@@ -144,6 +140,7 @@ async fn swap_positions_and_stateful_scrubbing() {
             allowed_mcp_tools: None,
             ttl_secs: 600,
             max_uses: None,
+            allow_wildcard_secrets: false,
         })
         .await
         .unwrap();
@@ -168,9 +165,7 @@ async fn swap_positions_and_stateful_scrubbing() {
     });
 
     let ph = &meta.placeholder;
-    let body = format!(
-        "{{\"api_key\":\"{ph}\",\"note\":\"the key is {ph} ok\"}}"
-    );
+    let body = format!("{{\"api_key\":\"{ph}\",\"note\":\"the key is {ph} ok\"}}");
     let request = format!(
         "POST http://127.0.0.1:{upstream_port}/v1/chat?api_key={ph}&x=1 HTTP/1.1\r\n\
          Host: 127.0.0.1:{upstream_port}\r\n\
@@ -209,7 +204,11 @@ async fn swap_positions_and_stateful_scrubbing() {
         );
         assert!(!cap[0].request_line.contains(REAL));
         // Body credential slot swapped, prose note did not.
-        assert!(cap[0].body.contains(&format!("\"api_key\":\"{REAL}\"")), "body: {}", cap[0].body);
+        assert!(
+            cap[0].body.contains(&format!("\"api_key\":\"{REAL}\"")),
+            "body: {}",
+            cap[0].body
+        );
         assert!(
             cap[0].body.contains(&format!("the key is {ph} ok")),
             "body: {}",
@@ -217,7 +216,11 @@ async fn swap_positions_and_stateful_scrubbing() {
         );
         // Accept-Encoding forced to identity upstream.
         let lower = cap[0].headers.to_ascii_lowercase();
-        assert!(lower.contains("accept-encoding: identity"), "headers: {}", cap[0].headers);
+        assert!(
+            lower.contains("accept-encoding: identity"),
+            "headers: {}",
+            cap[0].headers
+        );
         assert!(!lower.contains("gzip"), "headers: {}", cap[0].headers);
     }
 
@@ -299,7 +302,9 @@ async fn duplicate_host_and_missing_host_rejected() {
         cap[0].request_line
     );
     assert!(
-        cap[0].headers.contains(&format!("127.0.0.1:{upstream_port}")),
+        cap[0]
+            .headers
+            .contains(&format!("127.0.0.1:{upstream_port}")),
         "forwarded host not derived: {}",
         cap[0].headers
     );

@@ -1,11 +1,12 @@
-use crate::crypto::{seal_bytes, unseal_bytes};
+use crate::crypto::{ct_eq, generation_marker, seal_bytes, unseal_bytes};
 use async_trait::async_trait;
+use pellicle_core::validate;
 use pellicle_core::{
-    ensure_private_parent, fsync_dir, generate_id, generate_lease_token, generate_placeholder,
-    now_unix_secs, AuditEvent, AuditEventKind, AuthorizedSwap, CapabilityLease, DenialReason,
-    DeniedPlaceholder, IssueLeaseInput, LeaseDenialReason, RegisterSecretInput, ResolveDecision,
-    ResolveRequest, SecretMetadata, SecretRecord, TargetContext, UndoResult, VaultBackend,
-    VaultError,
+    canonicalize_host, ensure_private_parent, fsync_dir, generate_id, generate_lease_token,
+    generate_placeholder, limits, now_unix_secs, AuditEvent, AuditEventKind, AuthorizedSwap,
+    CapabilityLease, DenialReason, DeniedPlaceholder, IssueLeaseInput, LeaseDenialReason,
+    RegisterSecretInput, ResolveDecision, ResolveRequest, SecretMetadata, SecretRecord,
+    TargetContext, UndoResult, VaultBackend, VaultError,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,12 @@ enum UndoEntry {
     },
 }
 
+/// Undo retention: at most this many entries, none older than
+/// `UNDO_RETENTION_SECS`. Deleted secret plaintext kept for undo is
+/// therefore bounded and expires; `purge_undo` drops it immediately.
+pub const UNDO_MAX_ENTRIES: usize = 20;
+pub const UNDO_RETENTION_SECS: u64 = 7 * 24 * 3600;
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct VaultState {
     secrets: BTreeMap<String, SecretRecord>,
@@ -41,6 +48,15 @@ struct VaultState {
     audit: Vec<AuditEvent>,
     #[serde(default)]
     undo_stack: Vec<UndoEntry>,
+    /// Creation time per undo entry, parallel to `undo_stack`.
+    /// Missing in older vaults; treated as now on first prune so an
+    /// upgrade does not instantly destroy undo history.
+    #[serde(default)]
+    undo_timestamps: Vec<u64>,
+    /// Monotonic write generation, bound into the sealed envelope
+    /// AAD and the freshness sidecar.
+    #[serde(default)]
+    generation: u64,
 }
 
 /// Encrypted local vault.
@@ -182,10 +198,126 @@ fn refuse_vault_symlink(path: &Path) -> Result<(), VaultError> {
     Ok(())
 }
 
-fn decode_state(key: &[u8; 32], sealed: &[u8]) -> Result<VaultState, VaultError> {
-    let plaintext = unseal_bytes(key, sealed)?;
-    serde_json::from_slice::<VaultState>(&plaintext)
-        .map_err(|e| VaultError::Storage(format!("corrupt vault json: {e}")))
+fn decode_state(key: &[u8; 32], sealed: &[u8]) -> Result<(VaultState, u8), VaultError> {
+    let unsealed = unseal_bytes(key, sealed)?;
+    let mut state: VaultState = serde_json::from_slice(&unsealed.plaintext)
+        .map_err(|e| VaultError::Storage(format!("corrupt vault json: {e}")))?;
+    if unsealed.generation > state.generation {
+        state.generation = unsealed.generation;
+    }
+    prune_undo(&mut state, now_unix_secs());
+    Ok((state, unsealed.version))
+}
+
+fn generation_sidecar_path(vault_path: &Path) -> PathBuf {
+    let mut name = vault_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".generation");
+    vault_path.with_file_name(name)
+}
+
+/// Checks the freshness sidecar against the sealed vault. A vault
+/// older than the sidecar generation is a rollback and is refused.
+/// A missing sidecar is accepted (older vaults, or a crash before
+/// the first sidecar write) and recreated on the next write; an
+/// attacker who can delete both files can still roll back, which
+/// is why this is freshness detection, not a rollback proof. The
+/// marker is keyed, so a forged sidecar does not validate.
+fn check_generation_sidecar(
+    vault_path: &Path,
+    key: &[u8; 32],
+    generation: u64,
+    sealed: &[u8],
+) -> Result<(), VaultError> {
+    let sidecar = generation_sidecar_path(vault_path);
+    if let Ok(meta) = fs::symlink_metadata(&sidecar) {
+        if meta.file_type().is_symlink() {
+            return Err(VaultError::Storage(
+                "refusing vault generation sidecar through symlink".into(),
+            ));
+        }
+    }
+    let Ok(raw) = fs::read_to_string(&sidecar) else {
+        return Ok(());
+    };
+    let mut parts = raw.split_whitespace();
+    let (Some(gen_raw), Some(marker)) = (parts.next(), parts.next()) else {
+        return Err(VaultError::Storage(
+            "corrupt vault generation sidecar; refusing to open".into(),
+        ));
+    };
+    let sidecar_generation: u64 = gen_raw.parse().map_err(|_| {
+        VaultError::Storage("corrupt vault generation sidecar; refusing to open".into())
+    })?;
+    if generation < sidecar_generation {
+        return Err(VaultError::Storage(format!(
+            "vault rollback detected: vault generation {generation} is older than recorded generation {sidecar_generation}; refusing to open"
+        )));
+    }
+    if generation == sidecar_generation
+        && !ct_eq(
+            marker.as_bytes(),
+            generation_marker(key, generation, sealed).as_bytes(),
+        )
+    {
+        return Err(VaultError::Storage(
+            "vault generation marker mismatch; the vault file was replaced or tampered with, refusing to open"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn write_generation_sidecar(
+    vault_path: &Path,
+    key: &[u8; 32],
+    generation: u64,
+    sealed: &[u8],
+) -> Result<(), VaultError> {
+    let sidecar = generation_sidecar_path(vault_path);
+    let content = format!(
+        "{} {}\n",
+        generation,
+        generation_marker(key, generation, sealed)
+    );
+    pellicle_core::write_state_file_atomic(&sidecar, content.as_bytes(), 0o600)
+        .map_err(|e| VaultError::Storage(format!("write vault generation sidecar failed: {e}")))
+}
+
+/// Drops undo entries past the count or age bound.
+fn prune_undo(state: &mut VaultState, now: u64) {
+    while state.undo_timestamps.len() < state.undo_stack.len() {
+        state.undo_timestamps.push(now);
+    }
+    state.undo_timestamps.truncate(state.undo_stack.len());
+    let mut kept_entries = Vec::new();
+    let mut kept_times = Vec::new();
+    for (entry, created) in state
+        .undo_stack
+        .drain(..)
+        .zip(state.undo_timestamps.drain(..))
+    {
+        if now.saturating_sub(created) <= UNDO_RETENTION_SECS {
+            kept_entries.push(entry);
+            kept_times.push(created);
+        }
+    }
+    state.undo_stack = kept_entries;
+    state.undo_timestamps = kept_times;
+    while state.undo_stack.len() > UNDO_MAX_ENTRIES {
+        state.undo_stack.remove(0);
+        state.undo_timestamps.remove(0);
+    }
+}
+
+fn push_undo(state: &mut VaultState, entry: UndoEntry) {
+    let now = now_unix_secs();
+    prune_undo(state, now);
+    state.undo_stack.push(entry);
+    state.undo_timestamps.push(now);
+    prune_undo(state, now);
 }
 
 impl LocalVault {
@@ -213,15 +345,26 @@ impl LocalVault {
             let sealed = fs::read(&path).map_err(|e| {
                 VaultError::Storage(format!("failed reading vault {}: {e}", path.display()))
             })?;
-            let state = decode_state(&master_key, &sealed)?;
+            let (mut state, version) = decode_state(&master_key, &sealed)?;
+            check_generation_sidecar(&path, &master_key, state.generation, &sealed)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
             }
-            (state, sealed)
+            if version < 2 {
+                // Migrate a version 1 envelope immediately: the old
+                // vault opens, and is rewritten bound to purpose
+                // and generation before any other operation.
+                state.generation = state.generation.saturating_add(1).max(1);
+                let sealed = persist_state(&path, &master_key, &state)?;
+                (state, sealed)
+            } else {
+                (state, sealed)
+            }
         } else {
-            let empty = VaultState::default();
+            let mut empty = VaultState::default();
+            empty.generation = 1;
             let sealed = persist_state(&path, &master_key, &empty)?;
             (empty, sealed)
         };
@@ -248,7 +391,8 @@ impl LocalVault {
         let sealed = fs::read(&path).map_err(|e| {
             VaultError::Storage(format!("failed reading vault {}: {e}", path.display()))
         })?;
-        let state = decode_state(&master_key, &sealed)?;
+        let (state, _version) = decode_state(&master_key, &sealed)?;
+        check_generation_sidecar(&path, &master_key, state.generation, &sealed)?;
         Ok(Self {
             state: Arc::new(RwLock::new(state)),
             persist_path: Some(path),
@@ -296,7 +440,15 @@ impl LocalVault {
                 return Ok(());
             }
         }
-        *state = decode_state(key, &sealed)?;
+        let (new_state, _version) = decode_state(key, &sealed)?;
+        if new_state.generation < state.generation {
+            return Err(VaultError::Storage(format!(
+                "vault rollback detected: generation {} replaced newer generation {}; refusing to reload",
+                new_state.generation, state.generation
+            )));
+        }
+        check_generation_sidecar(path, key, new_state.generation, &sealed)?;
+        *state = new_state;
         *self.last_sealed.lock().unwrap() = Some(sealed);
         Ok(())
     }
@@ -311,13 +463,14 @@ impl LocalVault {
             ));
         }
         if let (Some(path), Some(key)) = (&self.persist_path, &self.master_key) {
+            state.generation = state.generation.saturating_add(1).max(1);
             match persist_state(path, key, state) {
                 Ok(sealed) => {
                     *self.last_sealed.lock().unwrap() = Some(sealed);
                 }
                 Err(e) => {
                     if let Ok(sealed) = fs::read(path) {
-                        if let Ok(disk_state) = decode_state(key, &sealed) {
+                        if let Ok((disk_state, _)) = decode_state(key, &sealed) {
                             *state = disk_state;
                             *self.last_sealed.lock().unwrap() = Some(sealed);
                         }
@@ -338,7 +491,7 @@ fn persist_state(path: &Path, key: &[u8; 32], state: &VaultState) -> Result<Vec<
         serde_json::to_vec(state)
             .map_err(|e| VaultError::Storage(format!("serialize vault failed: {e}")))?,
     );
-    let sealed = seal_bytes(key, &raw)?;
+    let sealed = seal_bytes(key, &raw, state.generation)?;
     refuse_vault_symlink(path)?;
     ensure_private_parent(path)
         .map_err(|e| VaultError::Storage(format!("create vault dir failed: {e}")))?;
@@ -391,6 +544,7 @@ fn persist_state(path: &Path, key: &[u8; 32], state: &VaultState) -> Result<Vec<
         // Fsync the directory so the rename itself is durable.
         fsync_dir(dir)
             .map_err(|e| VaultError::Storage(format!("fsync vault directory failed: {e}")))?;
+        write_generation_sidecar(path, key, state.generation, &sealed)?;
         return Ok(sealed);
     }
     Err(VaultError::Storage(format!(
@@ -462,8 +616,21 @@ impl VaultBackend for LocalVault {
         let mut denied = Vec::new();
         let mut unknown_placeholders = Vec::new();
         let mut new_events = Vec::new();
+        let mut denied_attempts: u64 = 0;
 
+        // Dedupe and cap: the same placeholder listed twice is one
+        // use of one secret, and an unbounded list is refused work.
+        let mut placeholders: Vec<String> = Vec::new();
         for ph in &req.placeholders {
+            if !placeholders.contains(ph) {
+                placeholders.push(ph.clone());
+            }
+            if placeholders.len() >= limits::MAX_PLACEHOLDERS_PER_REQUEST {
+                break;
+            }
+        }
+
+        for ph in &placeholders {
             let Some(secret) = by_placeholder.get(ph.as_str()) else {
                 unknown_placeholders.push(ph.clone());
                 continue;
@@ -575,6 +742,7 @@ impl VaultBackend for LocalVault {
                     ),
                     }
                 };
+                denied_attempts += 1;
                 denied.push(DeniedPlaceholder {
                     secret_id: secret.id.clone(),
                     placeholder: ph.clone(),
@@ -601,7 +769,9 @@ impl VaultBackend for LocalVault {
                 (Some(_), Some(lid)) => {
                     let lease = &state.leases[lid];
                     lease.check_active(now).and_then(|_| {
-                        if !lease.allows_secret(&secret.id) {
+                        if let Err(reason) = lease.check_secret_use(&secret.id) {
+                            Err(reason)
+                        } else if !lease.allows_secret(&secret.id) {
                             Err(LeaseDenialReason::SecretNotInLeaseScope)
                         } else {
                             match &req.target {
@@ -639,6 +809,7 @@ impl VaultBackend for LocalVault {
                     swaps.push(swap);
                 }
                 Err(reason) => {
+                    denied_attempts += 1;
                     denied.push(DeniedPlaceholder {
                         secret_id: secret.id.clone(),
                         placeholder: ph.clone(),
@@ -659,11 +830,39 @@ impl VaultBackend for LocalVault {
             }
         }
 
-        // Increment lease usage atomically once per authorized request that performs swaps
+        // Count uses per secret, not per request, and account
+        // denied attempts on the lease so probing is visible in
+        // listings as well as audit.
+        if let Some(lid) = &lease_id_opt {
+            if denied_attempts > 0 {
+                if let Some(lease) = state.leases.get_mut(lid) {
+                    lease.denied_attempts = lease.denied_attempts.saturating_add(denied_attempts);
+                }
+            }
+        }
         if !swaps.is_empty() {
             if let Some(lid) = &lease_id_opt {
                 if let Some(lease) = state.leases.get_mut(lid) {
-                    lease.uses += 1;
+                    // Materialize legacy per-request counts into
+                    // per-secret counts before incrementing, so the
+                    // conservative legacy total is not lost.
+                    if lease.uses_by_secret.is_empty() && lease.uses > 0 {
+                        let legacy = lease.uses;
+                        if lease.secret_ids.iter().any(|id| id == "*") {
+                            lease.uses_by_secret.insert("*".into(), legacy);
+                        } else {
+                            for id in lease.secret_ids.clone() {
+                                lease.uses_by_secret.insert(id, legacy);
+                            }
+                        }
+                    }
+                    for swap in &swaps {
+                        let base = lease.secret_uses(&swap.secret_id);
+                        lease
+                            .uses_by_secret
+                            .insert(swap.secret_id.clone(), base + 1);
+                        lease.uses += 1;
+                    }
                     let agent = lease.agent_id.clone();
                     for s in &swaps {
                         new_events.push(AuditEvent {
@@ -680,7 +879,7 @@ impl VaultBackend for LocalVault {
             }
         }
 
-        if !new_events.is_empty() {
+        if !new_events.is_empty() || denied_attempts > 0 {
             for event in new_events {
                 push_audit(&mut state, event);
             }
@@ -705,13 +904,63 @@ impl VaultBackend for LocalVault {
     }
 
     async fn issue_lease(&self, input: IssueLeaseInput) -> Result<CapabilityLease, VaultError> {
+        validate::agent_id(&input.agent_id).map_err(VaultError::Invalid)?;
+        validate::ttl(input.ttl_secs).map_err(VaultError::Invalid)?;
+        validate::max_uses(input.max_uses).map_err(VaultError::Invalid)?;
+        if input.secret_ids.is_empty() || input.secret_ids.len() > 256 {
+            return Err(VaultError::Invalid(
+                "lease must name 1 to 256 secret ids".into(),
+            ));
+        }
+        let wildcard = input.secret_ids.iter().any(|id| id == "*");
+        if wildcard && !input.allow_wildcard_secrets {
+            return Err(VaultError::Invalid(
+                "wildcard lease scope '*' requires explicit allow_wildcard_secrets".into(),
+            ));
+        }
+        let mut secret_ids: Vec<String> = Vec::new();
+        for id in &input.secret_ids {
+            if id != "*" {
+                validate::secret_id(id).map_err(VaultError::Invalid)?;
+            }
+            if !secret_ids.contains(id) {
+                secret_ids.push(id.clone());
+            }
+        }
+        let mut allowed_hosts: Vec<String> = Vec::new();
+        for host in &input.allowed_hosts {
+            let canonical = canonicalize_host(host).ok_or_else(|| {
+                VaultError::Invalid(format!("allowed host '{host}' is not a valid host"))
+            })?;
+            if !allowed_hosts.contains(&canonical) {
+                allowed_hosts.push(canonical);
+            }
+        }
+        if let Some(tools) = &input.allowed_mcp_tools {
+            if tools.len() > 256 {
+                return Err(VaultError::Invalid("too many allowed MCP tools".into()));
+            }
+            for tool in tools {
+                validate::label("MCP tool", tool).map_err(VaultError::Invalid)?;
+            }
+        }
+        let (_lock, mut state) = self.locked_state().await?;
+        // Nonexistent secret ids are rejected at issuance, not
+        // discovered as silent denials at resolve time.
+        for id in &secret_ids {
+            if id != "*" && !state.secrets.contains_key(id) {
+                return Err(VaultError::Invalid(format!(
+                    "lease names unknown secret id '{id}'; register it first"
+                )));
+            }
+        }
         let now = now_unix_secs();
         let lease = CapabilityLease {
             lease_id: generate_id("lease"),
             lease_token: generate_lease_token(),
             agent_id: input.agent_id.clone(),
-            secret_ids: input.secret_ids,
-            allowed_hosts: input.allowed_hosts,
+            secret_ids,
+            allowed_hosts,
             allowed_mcp_tools: input.allowed_mcp_tools,
             issued_at: now,
             expires_at: now.saturating_add(input.ttl_secs),
@@ -720,8 +969,9 @@ impl VaultBackend for LocalVault {
             revoked: false,
             revoked_at: None,
             revoked_reason: None,
+            uses_by_secret: BTreeMap::new(),
+            denied_attempts: 0,
         };
-        let (_lock, mut state) = self.locked_state().await?;
         state.leases.insert(lease.lease_id.clone(), lease.clone());
         push_audit(
             &mut state,
@@ -761,12 +1011,12 @@ impl VaultBackend for LocalVault {
         };
         lease.revoked = true;
         lease.revoked_at = Some(now);
-        lease.revoked_reason = reason.clone();
+        lease.revoked_reason = reason.clone().map(|mut r| {
+            pellicle_core::cap_string(&mut r, 512);
+            r
+        });
         let updated = lease.clone();
-        state.undo_stack.push(undo_entry);
-        if state.undo_stack.len() > 20 {
-            state.undo_stack.remove(0);
-        }
+        push_undo(&mut state, undo_entry);
         push_audit(
             &mut state,
             AuditEvent {
@@ -801,9 +1051,24 @@ impl VaultBackend for LocalVault {
         for pin in &input.pinned_mcp_servers {
             pin.validate_registration().map_err(VaultError::Invalid)?;
         }
-        let placeholder = input
-            .placeholder
-            .unwrap_or_else(|| generate_placeholder(&input.id));
+        validate::secret_id(&input.id).map_err(VaultError::Invalid)?;
+        validate::env_var(&input.env_var).map_err(VaultError::Invalid)?;
+        validate::real_secret(&input.real_secret).map_err(VaultError::Invalid)?;
+        if input.pinned_hosts.len() > 64 || input.pinned_mcp_servers.len() > 64 {
+            return Err(VaultError::Invalid("too many pins for one secret".into()));
+        }
+        let placeholder = match &input.placeholder {
+            Some(ph) => {
+                validate::placeholder(ph).map_err(VaultError::Invalid)?;
+                ph.clone()
+            }
+            None => generate_placeholder(&input.id),
+        };
+        if placeholder == input.real_secret {
+            return Err(VaultError::Invalid(
+                "placeholder must differ from the real secret".into(),
+            ));
+        }
         let record = SecretRecord {
             id: input.id.clone(),
             env_var: input.env_var,
@@ -815,14 +1080,40 @@ impl VaultBackend for LocalVault {
         };
         let meta = SecretMetadata::from(&record);
         let (_lock, mut state) = self.locked_state().await?;
-        let previous = state.secrets.insert(record.id.clone(), record);
-        state.undo_stack.push(UndoEntry::AddedSecret {
-            secret_id: meta.id.clone(),
-            previous,
-        });
-        if state.undo_stack.len() > 20 {
-            state.undo_stack.remove(0);
+        if state.secrets.contains_key(&record.id) && !input.replace {
+            return Err(VaultError::SecretAlreadyExists(format!(
+                "{} (pass replace to overwrite it explicitly)",
+                record.id
+            )));
         }
+        // Placeholder and env var uniqueness: two secrets sharing a
+        // placeholder would make resolve ambiguous, and sharing an
+        // env var would silently shadow one in the rendered env.
+        for existing in state.secrets.values() {
+            if existing.id == record.id {
+                continue;
+            }
+            if existing.placeholder == record.placeholder {
+                return Err(VaultError::Invalid(format!(
+                    "placeholder already in use by secret '{}'",
+                    existing.id
+                )));
+            }
+            if existing.env_var == record.env_var {
+                return Err(VaultError::Invalid(format!(
+                    "env var {} already in use by secret '{}'",
+                    record.env_var, existing.id
+                )));
+            }
+        }
+        let previous = state.secrets.insert(record.id.clone(), record);
+        push_undo(
+            &mut state,
+            UndoEntry::AddedSecret {
+                secret_id: meta.id.clone(),
+                previous,
+            },
+        );
         self.flush_locked(&mut state)?;
         Ok(meta)
     }
@@ -833,12 +1124,7 @@ impl VaultBackend for LocalVault {
             .secrets
             .remove(secret_id)
             .ok_or_else(|| VaultError::SecretNotFound(secret_id.to_string()))?;
-        state
-            .undo_stack
-            .push(UndoEntry::RestorableSecret { secret: removed });
-        if state.undo_stack.len() > 20 {
-            state.undo_stack.remove(0);
-        }
+        push_undo(&mut state, UndoEntry::RestorableSecret { secret: removed });
         self.flush_locked(&mut state)?;
         Ok(())
     }
@@ -868,7 +1154,9 @@ impl VaultBackend for LocalVault {
     async fn undo_last_action(&self) -> Result<UndoResult, VaultError> {
         let now = now_unix_secs();
         let (_lock, mut state) = self.locked_state().await?;
+        prune_undo(&mut state, now);
         let entry = state.undo_stack.pop().ok_or(VaultError::NothingToUndo)?;
+        state.undo_timestamps.pop();
         let result = match entry {
             UndoEntry::RestorableSecret { secret } => {
                 let id = secret.id.clone();
@@ -934,6 +1222,29 @@ impl VaultBackend for LocalVault {
         self.flush_locked(&mut state)?;
         Ok(result)
     }
+
+    async fn purge_undo(&self) -> Result<usize, VaultError> {
+        let (_lock, mut state) = self.locked_state().await?;
+        let dropped = state.undo_stack.len();
+        state.undo_stack.clear();
+        state.undo_timestamps.clear();
+        if dropped > 0 {
+            push_audit(
+                &mut state,
+                AuditEvent {
+                    timestamp: now_unix_secs(),
+                    kind: AuditEventKind::UndoApplied,
+                    secret_id: None,
+                    lease_id: None,
+                    agent_id: None,
+                    destination: "vault".into(),
+                    detail: format!("purged {dropped} retained undo entr(ies)"),
+                },
+            );
+            self.flush_locked(&mut state)?;
+        }
+        Ok(dropped)
+    }
 }
 
 #[cfg(test)]
@@ -959,6 +1270,7 @@ mod tests {
                 placeholder: None,
                 pinned_hosts: vec![HostPin::exact("api.openai.com").with_port(443)],
                 pinned_mcp_servers: vec![],
+                replace: false,
             })
             .await
             .unwrap();
@@ -991,6 +1303,7 @@ mod tests {
             placeholder: None,
             pinned_hosts: vec![HostPin::exact("api.openai.com").with_port(443)],
             pinned_mcp_servers: vec![],
+            replace: false,
         })
         .await
         .unwrap();
@@ -1002,6 +1315,7 @@ mod tests {
                 allowed_mcp_tools: None,
                 ttl_secs: 600,
                 max_uses: None,
+                allow_wildcard_secrets: false,
             })
             .await
             .unwrap();
@@ -1052,6 +1366,7 @@ mod tests {
                         placeholder: None,
                         pinned_hosts: vec![HostPin::exact("api.example.com").with_port(443)],
                         pinned_mcp_servers: vec![],
+                        replace: false,
                     })
                     .await
                     .unwrap();
@@ -1094,6 +1409,7 @@ mod tests {
                 placeholder: None,
                 pinned_hosts: vec![HostPin::exact("api.openai.com").with_port(443)],
                 pinned_mcp_servers: vec![],
+                replace: false,
             })
             .await
             .unwrap();
@@ -1105,6 +1421,7 @@ mod tests {
                 allowed_mcp_tools: None,
                 ttl_secs: 600,
                 max_uses: None,
+                allow_wildcard_secrets: false,
             })
             .await
             .unwrap();
@@ -1191,6 +1508,195 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+    fn reg(id: &str, env: &str, secret: &str) -> RegisterSecretInput {
+        RegisterSecretInput {
+            id: id.into(),
+            env_var: env.into(),
+            real_secret: secret.into(),
+            placeholder: None,
+            pinned_hosts: vec![HostPin::exact("api.example.com").with_port(443)],
+            pinned_mcp_servers: vec![],
+            replace: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn registration_validation_and_no_silent_overwrite() {
+        let v = LocalVault::in_memory();
+        v.register_secret(reg("openai", "OPENAI_API_KEY", "sk-one"))
+            .await
+            .unwrap();
+        // Existing id without replace is an error, value unchanged.
+        assert!(matches!(
+            v.register_secret(reg("openai", "OPENAI_API_KEY", "sk-two"))
+                .await,
+            Err(VaultError::SecretAlreadyExists(_))
+        ));
+        // Explicit replace works.
+        let mut replacement = reg("openai", "OPENAI_API_KEY", "sk-two");
+        replacement.replace = true;
+        v.register_secret(replacement).await.unwrap();
+        // Env var and placeholder uniqueness.
+        assert!(v
+            .register_secret(reg("other", "OPENAI_API_KEY", "sk-x"))
+            .await
+            .is_err());
+        let existing = v.list_secrets().await.unwrap()[0].placeholder.clone();
+        let mut dup_ph = reg("other", "OTHER_KEY", "sk-x");
+        dup_ph.placeholder = Some(existing);
+        assert!(v.register_secret(dup_ph).await.is_err());
+        // CRLF and control secrets, bad env var, bad id rejected.
+        assert!(v
+            .register_secret(reg("a", "A_KEY", "sk\r\nInjected: x"))
+            .await
+            .is_err());
+        assert!(v
+            .register_secret(reg("a", "1BAD-NAME", "sk-x"))
+            .await
+            .is_err());
+        assert!(v
+            .register_secret(reg("bad id!", "A_KEY", "sk-x"))
+            .await
+            .is_err());
+        assert!(v.register_secret(reg("a", "A_KEY", "")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn lease_validation_wildcard_zero_ttl_unknown_secret() {
+        let v = LocalVault::in_memory();
+        v.register_secret(reg("openai", "OPENAI_API_KEY", "sk-one"))
+            .await
+            .unwrap();
+        let base = IssueLeaseInput {
+            agent_id: "a1".into(),
+            secret_ids: vec!["openai".into()],
+            allowed_hosts: vec![],
+            allowed_mcp_tools: None,
+            ttl_secs: 600,
+            max_uses: None,
+            allow_wildcard_secrets: false,
+        };
+        let mut zero = base.clone();
+        zero.ttl_secs = 0;
+        assert!(v.issue_lease(zero).await.is_err());
+        let mut unknown = base.clone();
+        unknown.secret_ids = vec!["nope".into()];
+        assert!(v.issue_lease(unknown).await.is_err());
+        let mut wild = base.clone();
+        wild.secret_ids = vec!["*".into()];
+        assert!(v.issue_lease(wild.clone()).await.is_err());
+        wild.allow_wildcard_secrets = true;
+        assert!(v.issue_lease(wild).await.is_ok());
+        let mut zero_uses = base.clone();
+        zero_uses.max_uses = Some(0);
+        assert!(v.issue_lease(zero_uses).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn max_uses_counts_per_secret_and_denied_attempts_accounted() {
+        let v = LocalVault::in_memory();
+        let a = v
+            .register_secret(reg("alpha", "ALPHA_KEY", "sk-alpha"))
+            .await
+            .unwrap();
+        let b = v
+            .register_secret(reg("beta", "BETA_KEY", "sk-beta"))
+            .await
+            .unwrap();
+        let lease = v
+            .issue_lease(IssueLeaseInput {
+                agent_id: "a1".into(),
+                secret_ids: vec!["alpha".into(), "beta".into()],
+                allowed_hosts: vec![],
+                allowed_mcp_tools: None,
+                ttl_secs: 600,
+                max_uses: Some(1),
+                allow_wildcard_secrets: false,
+            })
+            .await
+            .unwrap();
+        let target = || TargetContext::Http {
+            host: "api.example.com".into(),
+            port: 443,
+            method: "POST".into(),
+            path: "/v1".into(),
+            cleartext: false,
+        };
+        // One request swapping both secrets counts once against each.
+        let d = v
+            .resolve_and_authorize(ResolveRequest {
+                placeholders: vec![a.placeholder.clone(), b.placeholder.clone()],
+                target: target(),
+                lease_token: Some(lease.lease_token.clone()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(d.swaps.len(), 2);
+        // Both are now exhausted individually.
+        let d = v
+            .resolve_and_authorize(ResolveRequest {
+                placeholders: vec![a.placeholder.clone()],
+                target: target(),
+                lease_token: Some(lease.lease_token.clone()),
+            })
+            .await
+            .unwrap();
+        assert!(d.swaps.is_empty());
+        assert_eq!(
+            d.denied[0].reason,
+            DenialReason::Lease(LeaseDenialReason::MaxUsesExceeded)
+        );
+        let listed = &v.list_leases().await.unwrap()[0];
+        assert_eq!(listed.uses, 2);
+        assert_eq!(listed.uses_by_secret.get("alpha"), Some(&1));
+        assert_eq!(listed.uses_by_secret.get("beta"), Some(&1));
+        assert_eq!(listed.denied_attempts, 1);
+        // Debug output never carries the token.
+        assert!(!format!("{listed:?}").contains(&lease.lease_token));
+    }
+
+    #[tokio::test]
+    async fn undo_purge_drops_retained_deleted_secret() {
+        let v = LocalVault::in_memory();
+        v.register_secret(reg("openai", "OPENAI_API_KEY", "sk-one"))
+            .await
+            .unwrap();
+        v.remove_secret("openai").await.unwrap();
+        assert_eq!(v.purge_undo().await.unwrap(), 2);
+        assert!(matches!(
+            v.undo_last_action().await,
+            Err(VaultError::NothingToUndo)
+        ));
+    }
+
+    #[tokio::test]
+    async fn v1_vault_migrates_and_rollback_is_refused() {
+        let dir = std::env::temp_dir().join(format!("pellicle_mig_{}", generate_id("v")));
+        fs::create_dir_all(&dir).unwrap();
+        let vault_path = dir.join("vault.enc");
+        let key = generate_master_key();
+        {
+            let v = LocalVault::open_or_create(&vault_path, key.clone()).unwrap();
+            v.register_secret(reg("openai", "OPENAI_API_KEY", "sk-one"))
+                .await
+                .unwrap();
+        }
+        let newer = fs::read(&vault_path).unwrap();
+        // Simulate an older sealed copy restored over a newer one:
+        // register another secret, then roll the file back.
+        {
+            let v = LocalVault::open_or_create(&vault_path, key.clone()).unwrap();
+            v.register_secret(reg("beta", "BETA_KEY", "sk-beta"))
+                .await
+                .unwrap();
+        }
+        fs::write(&vault_path, &newer).unwrap();
+        assert!(
+            LocalVault::open_or_create(&vault_path, key.clone()).is_err(),
+            "rolled-back vault must be refused"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

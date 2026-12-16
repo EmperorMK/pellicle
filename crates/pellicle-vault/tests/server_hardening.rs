@@ -1,6 +1,4 @@
-use pellicle_core::{
-    now_unix_secs, HostPin, IssueLeaseInput, RegisterSecretInput, VaultBackend,
-};
+use pellicle_core::{now_unix_secs, HostPin, IssueLeaseInput, RegisterSecretInput, VaultBackend};
 use pellicle_vault::{
     start_vault_server, validate_vault_server_config, LocalVault, RemoteVaultClient,
     VaultServerConfig,
@@ -77,7 +75,13 @@ async fn spawn_server(config: VaultServerConfig) -> (SocketAddr, Arc<LocalVault>
     (addr, vault)
 }
 
-async fn http(addr: SocketAddr, method: &str, path: &str, token: Option<&str>, body: &str) -> (u16, String) {
+async fn http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &str,
+) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
@@ -119,6 +123,7 @@ async fn resolve_denials_are_generic_for_proxy_token_detailed_for_admin() {
             placeholder: None,
             pinned_hosts: vec![HostPin::exact("api.openai.com").with_port(443)],
             pinned_mcp_servers: vec![],
+            replace: false,
         })
         .await
         .unwrap();
@@ -130,6 +135,7 @@ async fn resolve_denials_are_generic_for_proxy_token_detailed_for_admin() {
             allowed_mcp_tools: None,
             ttl_secs: 600,
             max_uses: None,
+            allow_wildcard_secrets: false,
         })
         .await
         .unwrap();
@@ -144,11 +150,20 @@ async fn resolve_denials_are_generic_for_proxy_token_detailed_for_admin() {
     .to_string();
     let (status, resp) = http(addr, "POST", "/v1/resolve", Some(PROXY), &body).await;
     assert_eq!(status, 200, "{resp}");
-    assert!(resp.contains("\"denied\""), "generic reason expected: {resp}");
+    assert!(
+        resp.contains("\"denied\""),
+        "generic reason expected: {resp}"
+    );
     assert!(!resp.contains("host_pin_mismatch"), "oracle leak: {resp}");
     assert!(!resp.contains("revoked"), "oracle leak: {resp}");
-    assert!(resp.contains("\"secret_id\":\"redacted\""), "secret id not redacted: {resp}");
-    assert!(!resp.contains("unknown_placeholders\":[\"pl_ph"), "unknown leak: {resp}");
+    assert!(
+        resp.contains("\"secret_id\":\"redacted\""),
+        "secret id not redacted: {resp}"
+    );
+    assert!(
+        !resp.contains("unknown_placeholders\":[\"pl_ph"),
+        "unknown leak: {resp}"
+    );
 
     // Admin gets the detailed reason.
     let (status, resp) = http(addr, "POST", "/v1/resolve", Some(ADMIN), &body).await;
@@ -183,7 +198,14 @@ async fn resolve_and_auth_failure_rate_limits() {
     })
     .await;
     for i in 0..2 {
-        let (status, _) = http(addr, "GET", "/v1/secrets", Some("wrong-token-0123456789abcdef0123"), "").await;
+        let (status, _) = http(
+            addr,
+            "GET",
+            "/v1/secrets",
+            Some("wrong-token-0123456789abcdef0123"),
+            "",
+        )
+        .await;
         assert_eq!(status, 401, "bad auth {i}");
     }
     let (status, _) = http(addr, "GET", "/v1/secrets", Some(ADMIN), "").await;
@@ -225,8 +247,16 @@ async fn audit_events_server_stamped_capped_and_not_forgeable_by_proxy() {
     let events = vault.list_audit(10).await.unwrap();
     assert_eq!(events.len(), 1, "forged event must not be stored");
     let ev = &events[0];
-    assert!(ev.timestamp >= now_unix_secs() - 5, "server-stamped: {}", ev.timestamp);
-    assert!(ev.detail.len() <= 1024, "detail capped: {}", ev.detail.len());
+    assert!(
+        ev.timestamp >= now_unix_secs() - 5,
+        "server-stamped: {}",
+        ev.timestamp
+    );
+    assert!(
+        ev.detail.len() <= 1024,
+        "detail capped: {}",
+        ev.detail.len()
+    );
 
     // Oversized audit body is rejected outright.
     let huge = serde_json::json!({

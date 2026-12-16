@@ -379,6 +379,7 @@ pub async fn run_with_pellicle(
             allowed_mcp_tools: None,
             ttl_secs: opts.ttl_secs,
             max_uses: opts.max_uses,
+            allow_wildcard_secrets: false,
         })
         .await
         .map_err(CliError::from_vault_error)?;
@@ -687,6 +688,7 @@ async fn run_sandbox_linux(
             allowed_mcp_tools: None,
             ttl_secs: opts.ttl_secs,
             max_uses: None,
+            allow_wildcard_secrets: false,
         })
         .await
         .map_err(CliError::from_vault_error)?;

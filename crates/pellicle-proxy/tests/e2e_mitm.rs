@@ -1,15 +1,15 @@
 use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
 use pellicle_core::{
     install_pq_provider, AuditEventKind, ExfilMode, HostPin, IssueLeaseInput, LeaseFailureMode,
     RegisterSecretInput, VaultBackend,
 };
 use pellicle_proxy::{start_mitm_proxy, CertificateAuthority, ProxyConfig};
 use pellicle_vault::{start_vault_server, LocalVault, RemoteVaultClient, VaultServerConfig};
-use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
 use rcgen::{CertificateParams, Issuer, KeyPair};
 use rustls::pki_types::{CertificateDer, ServerName};
 use std::io::BufReader;
@@ -74,7 +74,11 @@ async fn spawn_mock_https_server(
                             });
 
                             let resp_body = if echo_secret_back {
-                                format!(r#"{{"received_auth":"{}","received_body":{}}}"#, auth, serde_json::to_string(&body_str).unwrap())
+                                format!(
+                                    r#"{{"received_auth":"{}","received_body":{}}}"#,
+                                    auth,
+                                    serde_json::to_string(&body_str).unwrap()
+                                )
                             } else {
                                 r#"{"ok":true}"#.to_string()
                             };
@@ -162,10 +166,9 @@ async fn send_via_mitm_proxy(
     let sni = ServerName::try_from(connect_host.to_string()).unwrap();
     let tls = connector.connect(sni, tcp).await.unwrap();
 
-    let (mut inner_sender, inner_conn) =
-        hyper::client::conn::http1::handshake(TokioIo::new(tls))
-            .await
-            .unwrap();
+    let (mut inner_sender, inner_conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
     tokio::spawn(async move {
         let _ = inner_conn.await;
     });
@@ -180,7 +183,9 @@ async fn send_via_mitm_proxy(
     if let Some(lh) = lease_header {
         req_builder = req_builder.header("x-pellicle-lease", lh);
     }
-    let inner_req = req_builder.body(Full::new(Bytes::from(body.to_string()))).unwrap();
+    let inner_req = req_builder
+        .body(Full::new(Bytes::from(body.to_string())))
+        .unwrap();
     let resp = inner_sender.send_request(inner_req).await.unwrap();
     let status = resp.status();
     let echo_hdr = resp
@@ -189,7 +194,11 @@ async fn send_via_mitm_proxy(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
     let resp_bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    (status, String::from_utf8_lossy(&resp_bytes).to_string(), echo_hdr)
+    (
+        status,
+        String::from_utf8_lossy(&resp_bytes).to_string(),
+        echo_hdr,
+    )
 }
 
 #[tokio::test]
@@ -213,6 +222,7 @@ async fn e2e_mitm_pinning_exfil_scrubbing_and_lease_revocation() {
             placeholder: None,
             pinned_hosts: vec![HostPin::exact("127.0.0.1").with_port(pinned_addr.port())],
             pinned_mcp_servers: vec![],
+            replace: false,
         })
         .await
         .unwrap();
@@ -232,6 +242,7 @@ async fn e2e_mitm_pinning_exfil_scrubbing_and_lease_revocation() {
             allowed_mcp_tools: None,
             ttl_secs: 600,
             max_uses: Some(2),
+            allow_wildcard_secrets: false,
         })
         .await
         .unwrap();
@@ -239,7 +250,8 @@ async fn e2e_mitm_pinning_exfil_scrubbing_and_lease_revocation() {
     // Generate Root CA, persist & reload via PEM to test PEM roundtrip
     let ca_gen = CertificateAuthority::generate().unwrap();
     let ca_pub_pem = ca_gen.cert_pem().to_string();
-    let ca_reloaded = Arc::new(CertificateAuthority::from_pem(&ca_pub_pem, ca_gen.key_pem()).unwrap());
+    let ca_reloaded =
+        Arc::new(CertificateAuthority::from_pem(&ca_pub_pem, ca_gen.key_pem()).unwrap());
 
     let mut upstream_cas = Vec::new();
     upstream_cas.extend_from_slice(pinned_ca.as_bytes());
@@ -279,7 +291,11 @@ async fn e2e_mitm_pinning_exfil_scrubbing_and_lease_revocation() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "unexpected status with body: {resp_body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "unexpected status with body: {resp_body}"
+    );
     // Upstream received the real secret
     {
         let cap = pinned_captured.lock().unwrap();
@@ -290,7 +306,10 @@ async fn e2e_mitm_pinning_exfil_scrubbing_and_lease_revocation() {
     // Agent response was scrubbed so agent NEVER sees real secret!
     assert!(!resp_body.contains(real_openai_key));
     assert!(resp_body.contains(placeholder));
-    assert_eq!(echo_hdr.as_deref(), Some(format!("Bearer {placeholder}").as_str()));
+    assert_eq!(
+        echo_hdr.as_deref(),
+        Some(format!("Bearer {placeholder}").as_str())
+    );
 
     // 2. Prompt-injection exfil attempt to attacker server: attacker receives ONLY dummy string!
     let (exfil_status, _, _) = send_via_mitm_proxy(
@@ -365,6 +384,7 @@ async fn e2e_mitm_pinning_exfil_scrubbing_and_lease_revocation() {
             allowed_mcp_tools: None,
             ttl_secs: 600,
             max_uses: None,
+            allow_wildcard_secrets: false,
         })
         .await
         .unwrap();
@@ -402,9 +422,15 @@ async fn e2e_mitm_pinning_exfil_scrubbing_and_lease_revocation() {
     assert!(revoked_body.contains("Revoked"));
 
     let audit = vault.list_audit(100).await.unwrap();
-    assert!(audit.iter().any(|e| e.kind == AuditEventKind::HostPinMismatchBlockedOrDummy));
-    assert!(audit.iter().any(|e| e.kind == AuditEventKind::DomainFrontingRejected));
-    assert!(audit.iter().any(|e| e.kind == AuditEventKind::ResponseScrubbed));
+    assert!(audit
+        .iter()
+        .any(|e| e.kind == AuditEventKind::HostPinMismatchBlockedOrDummy));
+    assert!(audit
+        .iter()
+        .any(|e| e.kind == AuditEventKind::DomainFrontingRejected));
+    assert!(audit
+        .iter()
+        .any(|e| e.kind == AuditEventKind::ResponseScrubbed));
     assert!(audit.iter().any(|e| e.kind == AuditEventKind::LeaseRevoked));
 }
 
@@ -426,6 +452,7 @@ async fn e2e_isolated_container_remote_vaultd_tls() {
             placeholder: None,
             pinned_hosts: vec![HostPin::exact("127.0.0.1").with_port(pinned_addr.port())],
             pinned_mcp_servers: vec![],
+            replace: false,
         })
         .await
         .unwrap();
@@ -437,6 +464,7 @@ async fn e2e_isolated_container_remote_vaultd_tls() {
             allowed_mcp_tools: None,
             ttl_secs: 300,
             max_uses: None,
+            allow_wildcard_secrets: false,
         })
         .await
         .unwrap();
@@ -463,7 +491,12 @@ async fn e2e_isolated_container_remote_vaultd_tls() {
     let vault_url = format!("https://127.0.0.1:{}", vault_addr.port());
     // Worker/proxy side ONLY gets proxy-scoped RemoteVaultClient (zero vault files on disk!)
     let proxy_remote_client = Arc::new(
-        RemoteVaultClient::new(&vault_url, "proxy-scoped-token-0123456789abcdef", Some(vault_ca.as_bytes())).unwrap(),
+        RemoteVaultClient::new(
+            &vault_url,
+            "proxy-scoped-token-0123456789abcdef",
+            Some(vault_ca.as_bytes()),
+        )
+        .unwrap(),
     );
     // Least-privilege verification: proxy_token CANNOT list secrets or revoke leases
     assert!(proxy_remote_client.list_secrets().await.is_err());
@@ -535,5 +568,8 @@ async fn e2e_isolated_container_remote_vaultd_tls() {
     assert_eq!(status_after, StatusCode::FORBIDDEN);
     // Proxy-scoped resolve returns a generic denial, not the detailed
     // reason: no oracle for lease state through the proxy token.
-    assert!(!body_after.contains("Revoked"), "body leaked detail: {body_after}");
+    assert!(
+        !body_after.contains("Revoked"),
+        "body leaked detail: {body_after}"
+    );
 }

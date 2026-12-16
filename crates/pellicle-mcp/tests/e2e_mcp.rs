@@ -1,14 +1,14 @@
 use bytes::Bytes;
-use pellicle_core::{
-    ExfilMode, IssueLeaseInput, LeaseFailureMode, McpPin, RegisterSecretInput, VaultBackend,
-};
-use pellicle_mcp::{bridge_stdio_streams, start_http_mcp_proxy, McpInterceptorConfig};
-use pellicle_vault::LocalVault;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use pellicle_core::{
+    ExfilMode, IssueLeaseInput, LeaseFailureMode, McpPin, RegisterSecretInput, VaultBackend,
+};
+use pellicle_mcp::{bridge_stdio_streams, start_http_mcp_proxy, McpInterceptorConfig};
+use pellicle_vault::LocalVault;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -33,6 +33,7 @@ async fn e2e_stdio_mcp_pinning_swap_and_scrub() {
                 allow_argument_swap: false,
                 allow_any_tool: false,
             }],
+            replace: false,
         })
         .await
         .unwrap();
@@ -45,6 +46,7 @@ async fn e2e_stdio_mcp_pinning_swap_and_scrub() {
             allowed_mcp_tools: Some(vec!["create_issue".into()]),
             ttl_secs: 600,
             max_uses: None,
+            allow_wildcard_secrets: false,
         })
         .await
         .unwrap();
@@ -180,6 +182,7 @@ async fn e2e_http_mcp_proxy() {
                 pin.allow_cleartext = true;
                 pin
             }],
+            replace: false,
         })
         .await
         .unwrap();
@@ -191,6 +194,7 @@ async fn e2e_http_mcp_proxy() {
             allowed_mcp_tools: None,
             ttl_secs: 600,
             max_uses: None,
+            allow_wildcard_secrets: false,
         })
         .await
         .unwrap();
@@ -277,7 +281,9 @@ async fn e2e_http_mcp_proxy() {
         .uri("/mcp")
         .header("host", mcp_addr.to_string())
         .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(serde_json::to_vec(&req_json).unwrap())))
+        .body(Full::new(Bytes::from(
+            serde_json::to_vec(&req_json).unwrap(),
+        )))
         .unwrap();
     let resp = sender.send_request(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
