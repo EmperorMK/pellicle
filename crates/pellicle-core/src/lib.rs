@@ -129,6 +129,11 @@ pub struct HostPin {
     pub path_prefixes: Vec<String>,
     #[serde(default)]
     pub methods: Vec<String>,
+    /// Explicit per-pin opt-in to swapping the real secret onto a
+    /// cleartext HTTP request. Default false: swaps only happen over
+    /// TLS, so a pinned secret is never sent in plaintext by accident.
+    #[serde(default)]
+    pub allow_cleartext: bool,
 }
 
 impl HostPin {
@@ -138,11 +143,17 @@ impl HostPin {
             port: None,
             path_prefixes: Vec::new(),
             methods: Vec::new(),
+            allow_cleartext: false,
         }
     }
 
     pub fn with_port(mut self, port: u16) -> Self {
         self.port = Some(port);
+        self
+    }
+
+    pub fn with_allow_cleartext(mut self, allow: bool) -> Self {
+        self.allow_cleartext = allow;
         self
     }
 
@@ -189,6 +200,11 @@ pub struct McpPin {
     pub server_id: String,
     #[serde(default)]
     pub allowed_tools: Vec<String>,
+    /// Explicit per-pin opt-in to swapping onto a cleartext HTTP MCP
+    /// upstream. Default false. Stdio MCP is local IPC, not cleartext
+    /// network traffic, and is unaffected.
+    #[serde(default)]
+    pub allow_cleartext: bool,
 }
 
 impl McpPin {
@@ -196,6 +212,7 @@ impl McpPin {
         Self {
             server_id: server_id.into(),
             allowed_tools: Vec::new(),
+            allow_cleartext: false,
         }
     }
 
@@ -375,11 +392,18 @@ pub enum TargetContext {
         port: u16,
         method: String,
         path: String,
+        /// True when the request would leave over cleartext HTTP
+        /// rather than TLS. Missing in older payloads means TLS.
+        #[serde(default)]
+        cleartext: bool,
     },
     Mcp {
         server_id: String,
         tool_name: Option<String>,
         method: String,
+        /// True for a cleartext HTTP MCP upstream. Stdio is false.
+        #[serde(default)]
+        cleartext: bool,
     },
 }
 
@@ -420,6 +444,9 @@ pub struct DeniedPlaceholder {
 pub enum DenialReason {
     HostPinMismatch,
     McpPinMismatch,
+    /// Pin matched but the swap would go over cleartext and the pin
+    /// does not opt in to cleartext.
+    CleartextSwapDenied,
     Lease(LeaseDenialReason),
 }
 
@@ -437,6 +464,7 @@ pub enum AuditEventKind {
     HostPinMismatchBlockedOrDummy,
     McpPinMismatchBlockedOrDummy,
     LeaseDenied,
+    CleartextSwapDenied,
     DomainFrontingRejected,
     LeaseIssued,
     LeaseRevoked,

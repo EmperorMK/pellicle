@@ -376,11 +376,16 @@ impl VaultBackend for LocalVault {
                 port,
                 method,
                 path,
-            } => format!("{method} https://{host}:{port}{path}"),
+                cleartext,
+            } => format!(
+                "{method} {}://{host}:{port}{path}",
+                if *cleartext { "http" } else { "https" }
+            ),
             TargetContext::Mcp {
                 server_id,
                 tool_name,
                 method,
+                ..
             } => format!(
                 "mcp://{}/{} ({})",
                 server_id,
@@ -400,29 +405,79 @@ impl VaultBackend for LocalVault {
                 continue;
             };
 
-            // 1. Strict destination pinning check
-            let pin_ok = match &req.target {
+            // 1. Strict destination pinning check, plus cleartext
+            // policy: a matching pin only authorizes a cleartext swap
+            // when it explicitly opts in.
+            #[derive(PartialEq)]
+            enum PinOutcome {
+                Ok,
+                Mismatch,
+                CleartextDenied,
+            }
+            let pin_outcome = match &req.target {
                 TargetContext::Http {
                     host,
                     port,
                     method,
                     path,
-                } => secret
-                    .pinned_hosts
-                    .iter()
-                    .any(|pin| pin.matches(host, *port, method, path)),
+                    cleartext,
+                } => {
+                    let mut matched = false;
+                    let mut allowed = false;
+                    for pin in &secret.pinned_hosts {
+                        if pin.matches(host, *port, method, path) {
+                            matched = true;
+                            if !cleartext || pin.allow_cleartext {
+                                allowed = true;
+                            }
+                        }
+                    }
+                    if allowed {
+                        PinOutcome::Ok
+                    } else if matched {
+                        PinOutcome::CleartextDenied
+                    } else {
+                        PinOutcome::Mismatch
+                    }
+                }
                 TargetContext::Mcp {
                     server_id,
                     tool_name,
+                    cleartext,
                     ..
-                } => secret
-                    .pinned_mcp_servers
-                    .iter()
-                    .any(|pin| pin.matches(server_id, tool_name.as_deref())),
+                } => {
+                    let mut matched = false;
+                    let mut allowed = false;
+                    for pin in &secret.pinned_mcp_servers {
+                        if pin.matches(server_id, tool_name.as_deref()) {
+                            matched = true;
+                            if !cleartext || pin.allow_cleartext {
+                                allowed = true;
+                            }
+                        }
+                    }
+                    if allowed {
+                        PinOutcome::Ok
+                    } else if matched {
+                        PinOutcome::CleartextDenied
+                    } else {
+                        PinOutcome::Mismatch
+                    }
+                }
             };
 
-            if !pin_ok {
-                let (reason, kind, detail) = match &req.target {
+            if pin_outcome != PinOutcome::Ok {
+                let (reason, kind, detail) = if pin_outcome == PinOutcome::CleartextDenied {
+                    (
+                        DenialReason::CleartextSwapDenied,
+                        AuditEventKind::CleartextSwapDenied,
+                        format!(
+                            "cleartext swap for secret '{}' denied: pin does not opt in to cleartext; real credential withheld",
+                            secret.id
+                        ),
+                    )
+                } else {
+                    match &req.target {
                     TargetContext::Http { host, .. } => (
                         DenialReason::HostPinMismatch,
                         AuditEventKind::HostPinMismatchBlockedOrDummy,
@@ -445,6 +500,7 @@ impl VaultBackend for LocalVault {
                             secret.id
                         ),
                     ),
+                    }
                 };
                 denied.push(DeniedPlaceholder {
                     secret_id: secret.id.clone(),
@@ -980,6 +1036,7 @@ mod tests {
                     port: 443,
                     method: "POST".into(),
                     path: "/v1/chat".into(),
+                    cleartext: false,
                 },
                 lease_token: Some(lease.lease_token.clone()),
             })

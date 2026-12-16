@@ -35,6 +35,13 @@ pub struct McpInterceptorConfig {
     /// The child environment is otherwise built from an allowlist, and
     /// credential shaped names are refused even when listed here.
     pub pass_env: Vec<String>,
+    /// Client credential for the HTTP MCP proxy, presented as
+    /// `Authorization: Bearer <token>`. Required when the HTTP proxy
+    /// binds a non-loopback address.
+    pub client_auth_token: Option<String>,
+    /// Set by the HTTP proxy when the upstream is cleartext HTTP, so
+    /// the vault can enforce per-pin cleartext opt-in. Stdio is false.
+    pub upstream_cleartext: bool,
 }
 
 impl Default for McpInterceptorConfig {
@@ -45,6 +52,8 @@ impl Default for McpInterceptorConfig {
             exfil_mode: ExfilMode::PassthroughDummy,
             lease_failure_mode: LeaseFailureMode::FailClosed,
             pass_env: Vec::new(),
+            client_auth_token: None,
+            upstream_cleartext: false,
         }
     }
 }
@@ -180,6 +189,7 @@ pub async fn intercept_mcp_request(
                 server_id: cfg.server_id.clone(),
                 tool_name: tool_name.clone(),
                 method: method.clone(),
+                cleartext: cfg.upstream_cleartext,
             },
             lease_token: cfg.lease_token.clone(),
         })
@@ -206,6 +216,21 @@ pub async fn intercept_mcp_request(
                         }),
                     });
                 }
+            }
+            DenialReason::CleartextSwapDenied => {
+                return Ok(InterceptOutcome::Reject {
+                    error_response: json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "error": {
+                            "code": -32005,
+                            "message": format!(
+                                "Pellicle: cleartext MCP swap denied for '{}': pin does not opt in to cleartext",
+                                denied.secret_id
+                            )
+                        }
+                    }),
+                });
             }
             DenialReason::Lease(reason) => {
                 if cfg.lease_failure_mode == LeaseFailureMode::FailClosed {
@@ -448,7 +473,20 @@ pub async fn start_http_mcp_proxy(
     upstream_ca_pem: Option<&[u8]>,
 ) -> Result<()> {
     install_pq_provider();
+    let listen_addr = listener.local_addr()?;
+    if let Some(token) = &cfg.client_auth_token {
+        if token.len() < 16 {
+            anyhow::bail!("MCP proxy client auth token must be at least 16 characters");
+        }
+    }
+    if !listen_addr.ip().is_loopback() && cfg.client_auth_token.is_none() {
+        anyhow::bail!(
+            "refusing MCP HTTP proxy on non-loopback {listen_addr} without a client auth token"
+        );
+    }
     let url = Url::parse(upstream_url).context("parse upstream MCP URL")?;
+    let mut cfg = cfg;
+    cfg.upstream_cleartext = url.scheme() == "http";
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(pem) = upstream_ca_pem {
@@ -511,6 +549,38 @@ async fn handle_http_mcp(
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let method = req.method().clone();
     let req_headers = req.headers().clone();
+    if let Some(expected) = &state.cfg.client_auth_token {
+        let presented = req_headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+            .map(|v| v.trim().to_string())
+            .or_else(|| {
+                req_headers
+                    .get("x-pellicle-proxy-auth")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.trim().to_string())
+            });
+        let ok = presented
+            .map(|tok| {
+                tok.len() == expected.len()
+                    && tok
+                        .bytes()
+                        .zip(expected.bytes())
+                        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                        == 0
+            })
+            .unwrap_or(false);
+        if !ok {
+            return Ok(Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    "{\"error\":\"proxy client authentication required\"}",
+                )))
+                .unwrap());
+        }
+    }
     let body_bytes = match req.into_body().collect().await {
         Ok(b) => b.to_bytes(),
         Err(e) => {
@@ -577,7 +647,7 @@ async fn handle_http_mcp(
     {
         let h = out_req.headers_mut().unwrap();
         for (name, val) in req_headers.iter() {
-            if name == HOST || name == CONTENT_LENGTH || name.as_str() == "x-pellicle-lease" {
+            if name == HOST || name == CONTENT_LENGTH || name.as_str() == "x-pellicle-lease" || name.as_str() == "x-pellicle-proxy-auth" {
                 continue;
             }
             h.append(name.clone(), val.clone());

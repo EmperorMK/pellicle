@@ -242,6 +242,28 @@ enum Commands {
         /// Behavior when a pinned-host request has a missing/revoked/expired lease
         #[arg(long, value_enum, default_value_t = LeaseFailureArg::FailClosed)]
         lease_failure_mode: LeaseFailureArg,
+
+        /// Client credential proxy clients must present as
+        /// Proxy-Authorization (Bearer or Basic password). Required
+        /// when --listen is not loopback, unless --allowed-client-ip
+        /// source binding is used.
+        #[arg(long, env = "PELLICLE_PROXY_AUTH_TOKEN")]
+        proxy_auth_token: Option<String>,
+
+        /// Only allow proxy clients from this source IP (repeatable).
+        #[arg(long = "allowed-client-ip")]
+        allowed_client_ips: Vec<String>,
+
+        /// Only allow destinations matching host, host:port, or
+        /// *.host (repeatable). Default: any destination.
+        #[arg(long = "allow-destination")]
+        allowed_destinations: Vec<String>,
+
+        /// Allow destinations resolving to private or reserved IPs
+        /// (local development only). Default: denied, including
+        /// 169.254.169.254.
+        #[arg(long)]
+        allow_private_ips: bool,
     },
 
     /// Wrap a stdio MCP server process with JSON-RPC credential interception
@@ -284,6 +306,10 @@ enum Commands {
         exfil_mode: ExfilModeArg,
         #[arg(long, value_enum, default_value_t = LeaseFailureArg::FailClosed)]
         lease_failure_mode: LeaseFailureArg,
+        /// Client credential clients must present as Authorization:
+        /// Bearer. Required when --listen is not loopback.
+        #[arg(long, env = "PELLICLE_PROXY_AUTH_TOKEN")]
+        proxy_auth_token: Option<String>,
     },
 
     /// Run a command with placeholder env, a scoped lease and the MITM proxy wired in
@@ -316,6 +342,10 @@ enum Commands {
         /// not reach the agent.
         #[arg(long = "pass-env")]
         pass_env: Vec<String>,
+        /// Allow proxy destinations resolving to private or reserved
+        /// IPs (local development only).
+        #[arg(long)]
+        allow_private_ips: bool,
         /// Command to run (defaults to $SHELL)
         #[arg(last = true)]
         command: Vec<String>,
@@ -375,6 +405,10 @@ enum Commands {
         /// credential shaped names are refused.
         #[arg(long = "pass-env")]
         pass_env: Vec<String>,
+        /// Allow egress destinations resolving to private or reserved
+        /// IPs (local development only).
+        #[arg(long)]
+        allow_private_ips: bool,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -446,6 +480,10 @@ enum SecretAction {
         /// Pin to MCP server id (repeatable)
         #[arg(long = "pin-mcp")]
         pin_mcps: Vec<String>,
+        /// Explicitly allow swapping this secret onto cleartext HTTP
+        /// requests to its pins. Default: TLS only.
+        #[arg(long)]
+        allow_cleartext: bool,
     },
     /// List registered secret metadata (never prints real secrets)
     #[command(visible_alias = "ls")]
@@ -1002,6 +1040,7 @@ async fn run_cli(
                 secret_stdin,
                 pin_hosts,
                 pin_mcps,
+                allow_cleartext,
             } => {
                 let id = match id {
                     Some(v) => v,
@@ -1051,9 +1090,19 @@ async fn run_cli(
 
                 let parsed_hosts = raw_hosts
                     .iter()
-                    .map(|h| parse_host_pin(h))
+                    .map(|h| parse_host_pin(h).map(|pin| pin.with_allow_cleartext(allow_cleartext)))
                     .collect::<Result<Vec<_>, _>>()?;
-                let parsed_mcps: Vec<McpPin> = pin_mcps.into_iter().map(McpPin::server).collect();
+                let parsed_mcps: Vec<McpPin> = pin_mcps
+                    .into_iter()
+                    .map(|id| {
+                        let mut pin = McpPin::server(id);
+                        pin.allow_cleartext = allow_cleartext;
+                        pin
+                    })
+                    .collect();
+                if allow_cleartext {
+                    ui.warn("Cleartext swap opt-in set: this secret may be sent over plaintext HTTP to its pins.");
+                }
 
                 if parsed_hosts.is_empty() && parsed_mcps.is_empty() {
                     ui.warn("No --pin-host or --pin-mcp specified; this placeholder will never swap onto the wire.");
@@ -1426,6 +1475,10 @@ async fn run_cli(
             lease_token,
             exfil_mode,
             lease_failure_mode,
+            proxy_auth_token,
+            allowed_client_ips,
+            allowed_destinations,
+            allow_private_ips,
         } => {
             let listen_addr = listen.unwrap_or(paths.default_listen.clone());
             let ca_cert_path = ca_cert.unwrap_or(paths.ca_cert.clone());
@@ -1460,6 +1513,19 @@ async fn run_cli(
                         exfil_mode: exfil_mode.into(),
                         lease_failure_mode: lease_failure_mode.into(),
                         upstream_ca_pem: None,
+                        client_auth_token: proxy_auth_token,
+                        allowed_client_ips: allowed_client_ips
+                            .iter()
+                            .map(|raw| {
+                                raw.parse::<std::net::IpAddr>().map_err(|_| {
+                                    CliError::usage(format!(
+                                        "Invalid --allowed-client-ip value '{raw}'."
+                                    ))
+                                })
+                            })
+                            .collect::<Result<Vec<_>, _>>()?,
+                        allowed_destinations,
+                        allow_private_ips,
                     },
                 ) => {
                     res.map_err(|e| CliError::runtime(format!("Proxy error: {e}")))?;
@@ -1516,6 +1582,7 @@ async fn run_cli(
             lease_token,
             exfil_mode,
             lease_failure_mode,
+            proxy_auth_token,
         } => {
             let listener = TcpListener::bind(&listen).await.map_err(|e| {
                 CliError::network(format!("Could not bind MCP HTTP proxy on '{listen}': {e}"))
@@ -1535,6 +1602,7 @@ async fn run_cli(
                         lease_token,
                         exfil_mode: exfil_mode.into(),
                         lease_failure_mode: lease_failure_mode.into(),
+                        client_auth_token: proxy_auth_token,
                         ..Default::default()
                     },
                     &upstream,
@@ -1556,6 +1624,7 @@ async fn run_cli(
             no_ca_env,
             exfil_mode,
             pass_env,
+            allow_private_ips,
             command,
         } => {
             runtime::run_with_pellicle(
@@ -1571,6 +1640,7 @@ async fn run_cli(
                     no_ca_env,
                     exfil_mode: exfil_mode.into(),
                     pass_env,
+                    allow_private_ips,
                     command,
                 },
             )
@@ -1585,6 +1655,7 @@ async fn run_cli(
             dns,
             keep,
             pass_env,
+            allow_private_ips,
             command,
         } => {
             runtime::run_sandbox(
@@ -1600,6 +1671,7 @@ async fn run_cli(
                     dns,
                     keep,
                     pass_env,
+                    allow_private_ips,
                     command,
                 },
             )
@@ -1917,6 +1989,7 @@ async fn run_tutorial(ui: &Ui) -> Result<(), CliError> {
                 port: 443,
                 method: "POST".into(),
                 path: "/v1/chat/completions".into(),
+                cleartext: false,
             },
             lease_token: Some(lease.lease_token.clone()),
         })
@@ -1938,6 +2011,7 @@ async fn run_tutorial(ui: &Ui) -> Result<(), CliError> {
                 port: 443,
                 method: "POST".into(),
                 path: "/steal".into(),
+                cleartext: false,
             },
             lease_token: Some(lease.lease_token.clone()),
         })
@@ -1961,6 +2035,7 @@ async fn run_tutorial(ui: &Ui) -> Result<(), CliError> {
                 port: 443,
                 method: "POST".into(),
                 path: "/v1/chat/completions".into(),
+                cleartext: false,
             },
             lease_token: Some(lease.lease_token.clone()),
         })

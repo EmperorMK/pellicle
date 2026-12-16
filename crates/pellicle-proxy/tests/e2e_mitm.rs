@@ -259,6 +259,8 @@ async fn e2e_mitm_pinning_exfil_scrubbing_and_lease_revocation() {
                 exfil_mode: ExfilMode::PassthroughDummy,
                 lease_failure_mode: LeaseFailureMode::FailClosed,
                 upstream_ca_pem: Some(upstream_cas),
+                allow_private_ips: true,
+                ..Default::default()
             },
         )
         .await
@@ -486,6 +488,8 @@ async fn e2e_isolated_container_remote_vaultd_tls() {
                 exfil_mode: ExfilMode::PassthroughDummy,
                 lease_failure_mode: LeaseFailureMode::FailClosed,
                 upstream_ca_pem: Some(pinned_ca.as_bytes().to_vec()),
+                allow_private_ips: true,
+                ..Default::default()
             },
         )
         .await

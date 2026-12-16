@@ -39,6 +39,7 @@ pub struct RunOptions {
     /// Extra env var names to pass to the child. Credential shaped
     /// names are refused; see pellicle_core::sanitize_child_env.
     pub pass_env: Vec<String>,
+    pub allow_private_ips: bool,
     pub command: Vec<String>,
 }
 
@@ -383,6 +384,8 @@ pub async fn run_with_pellicle(
                 exfil_mode,
                 lease_failure_mode: LeaseFailureMode::FailClosed,
                 upstream_ca_pem: None,
+                allow_private_ips: opts.allow_private_ips,
+                ..Default::default()
             },
         )
         .await
@@ -461,6 +464,7 @@ pub struct SandboxOptions {
     pub dns: Option<String>,
     pub keep: bool,
     pub pass_env: Vec<String>,
+    pub allow_private_ips: bool,
     pub command: Vec<String>,
 }
 
@@ -766,6 +770,13 @@ async fn run_sandbox_linux(
                 exfil_mode: ExfilMode::PassthroughDummy,
                 lease_failure_mode: LeaseFailureMode::FailClosed,
                 upstream_ca_pem: None,
+                // Transparent clients cannot present credentials;
+                // bind to the namespace child address only.
+                allowed_client_ips: vec![child_ip
+                    .parse()
+                    .expect("child_ip is a generated IPv4 literal")],
+                allow_private_ips: opts.allow_private_ips,
+                ..Default::default()
             },
         )
         .await

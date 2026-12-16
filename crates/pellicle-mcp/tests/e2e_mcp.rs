@@ -28,6 +28,8 @@ async fn e2e_stdio_mcp_pinning_swap_and_scrub() {
             pinned_mcp_servers: vec![McpPin {
                 server_id: "github-mcp".into(),
                 allowed_tools: vec!["create_issue".into()],
+                // The HTTP MCP e2e upstream is cleartext loopback.
+                allow_cleartext: true,
             }],
         })
         .await
@@ -171,7 +173,11 @@ async fn e2e_http_mcp_proxy() {
             real_secret: real_secret.into(),
             placeholder: None,
             pinned_hosts: vec![],
-            pinned_mcp_servers: vec![McpPin::server("linear-mcp")],
+            pinned_mcp_servers: vec![{
+                let mut pin = McpPin::server("linear-mcp");
+                pin.allow_cleartext = true;
+                pin
+            }],
         })
         .await
         .unwrap();
