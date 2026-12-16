@@ -134,7 +134,7 @@ pub fn load_config(path: &Path) -> PellicleConfig {
 pub fn save_config(path: &Path, cfg: &PellicleConfig) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+            pellicle_core::ensure_private_dir(parent)?;
         }
     }
     let raw = toml::to_string_pretty(cfg).map_err(|e| std::io::Error::other(e.to_string()))?;

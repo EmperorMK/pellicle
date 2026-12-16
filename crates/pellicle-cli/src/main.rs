@@ -9,8 +9,9 @@ use config::{
     expand_user_alias, load_config, resolve_config_path, save_config, PellicleConfig, ProfileConfig,
 };
 use pellicle_core::{
-    now_unix_secs, AuditEventKind, ExfilMode, HostPin, IssueLeaseInput, LeaseFailureMode, McpPin,
-    RegisterSecretInput, TargetContext, ResolveRequest, VaultBackend,
+    ensure_private_dir, now_unix_secs, same_directory, write_private_file,
+    write_private_file_exclusive, AuditEventKind, ExfilMode, HostPin, IssueLeaseInput,
+    LeaseFailureMode, McpPin, RegisterSecretInput, TargetContext, ResolveRequest, VaultBackend,
 };
 use pellicle_mcp::{run_stdio_mcp_wrapper, start_http_mcp_proxy, McpInterceptorConfig};
 use pellicle_proxy::{start_mitm_proxy, CertificateAuthority, ProxyConfig};
@@ -30,7 +31,7 @@ use ui::{safe_print, safe_println, CliError, ColorMode, OutputFormat, Ui};
 #[command(
     name = "pellicle",
     version,
-    about = "Zero-trust placeholder .env + host-pinned MITM proxy & MCP interceptor gated by revocable capability leases",
+    about = "Placeholder .env + host-pinned MITM proxy & MCP interceptor gated by revocable capability leases (see README threat model)",
     after_help = "Examples:\n  pellicle quickstart              Guided interactive first-time setup\n  pellicle init                    Initialize encrypted vault and local Root CA\n  pellicle secret add              Interactively add and host-pin a secret\n  pellicle env --out .env.agent    Write safe fake placeholder .env for your agent\n  pellicle lease issue             Issue a time-limited capability lease\n  pellicle proxy                   Start local HTTP/HTTPS MITM credential proxy\n  pellicle doctor                  Check vault, CA, permissions, and lease health"
 )]
 struct Cli {
@@ -54,7 +55,7 @@ struct Cli {
     #[arg(long, global = true, env = "PELLICLE_MASTER_KEY")]
     master_key: Option<String>,
 
-    /// Remote pellicle-vaultd URL (for isolated worker boxes with zero local vault)
+    /// Remote pellicle-vaultd URL (for worker boxes with no local vault; this is the real trust boundary)
     #[arg(long, global = true, env = "PELLICLE_VAULT_URL")]
     remote_vault: Option<String>,
 
@@ -153,7 +154,7 @@ enum Commands {
     #[command(visible_alias = "setup")]
     Quickstart,
 
-    /// Interactive hands-on tutorial (safe sandbox, no files or network modified)
+    /// Interactive hands-on tutorial (in memory only, no files or network modified)
     Tutorial,
 
     /// Check vault, master key permissions, Root CA, and connectivity health
@@ -259,6 +260,11 @@ enum Commands {
         /// Optional CA cert file path to inject into child MCP server env
         #[arg(long)]
         ca_cert_path: Option<String>,
+        /// Extra env var name to pass to the MCP child (repeatable).
+        /// The child env is allowlisted by default and credential
+        /// shaped names are refused.
+        #[arg(long = "pass-env")]
+        pass_env: Vec<String>,
         /// Command and arguments for the MCP server (after --)
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -304,6 +310,12 @@ enum Commands {
         /// Behavior when a placeholder is sent to an unpinned host
         #[arg(long, value_enum, default_value_t = ExfilModeArg::PassthroughDummy)]
         exfil_mode: ExfilModeArg,
+        /// Extra env var name to pass to the child (repeatable). The
+        /// child env is allowlisted by default and credential shaped
+        /// names are refused, so real secrets in your shell env do
+        /// not reach the agent.
+        #[arg(long = "pass-env")]
+        pass_env: Vec<String>,
         /// Command to run (defaults to $SHELL)
         #[arg(last = true)]
         command: Vec<String>,
@@ -335,9 +347,10 @@ enum Commands {
         no_backup: bool,
     },
 
-    /// Run a command in a network namespace whose egress is transparently MITM-ed
+    /// Egress shaping (not a sandbox): run a command in a network namespace whose TCP egress is transparently proxied. The child shares the host filesystem and runs as the invoking user; this shapes network egress only and does not isolate a hostile same-user process.
     #[command(
-        after_help = "Requires Linux and root (CAP_NET_ADMIN). Examples:\n  sudo pellicle sandbox -- curl https://example.com\n  sudo pellicle sandbox --secret openai -- npm run agent"
+        visible_alias = "egress",
+        after_help = "Requires Linux and root (CAP_NET_ADMIN) to build the namespace; the child is dropped back to the invoking user (SUDO_UID). Examples:\n  sudo pellicle sandbox -- curl https://example.com\n  sudo pellicle sandbox --secret openai -- npm run agent"
     )]
     Sandbox {
         /// Secret IDs to authorize (default: all secrets in the vault)
@@ -358,6 +371,10 @@ enum Commands {
         /// Keep the network namespace and veth pair after exit (debugging)
         #[arg(long)]
         keep: bool,
+        /// Extra env var name to pass to the child (repeatable);
+        /// credential shaped names are refused.
+        #[arg(long = "pass-env")]
+        pass_env: Vec<String>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -579,17 +596,34 @@ fn parse_output_pref(s: &str) -> OutputFormat {
     }
 }
 
+fn warn_master_key_placement(key_file: &Path, vault_path: Option<&Path>) {
+    if let Some(vault) = vault_path {
+        if same_directory(key_file, vault) {
+            eprintln!(
+                "WARNING: master key {} sits beside the vault {} it decrypts.                  Anyone who can read that directory (including an agent running                  as your user) can decrypt every secret. Local mode protects                  against accidental leakage, not a hostile same-user process.                  Move the key elsewhere, or use a remote pellicle-vaultd as the                  trust boundary.",
+                key_file.display(),
+                vault.display()
+            );
+        }
+    }
+}
+
 fn load_or_create_master_key(
     master_key_opt: &Option<String>,
     key_file: &Path,
     create_if_missing: bool,
+    vault_path: Option<&Path>,
 ) -> Result<zeroize::Zeroizing<[u8; 32]>, CliError> {
     if let Some(hex_key) = master_key_opt {
+        eprintln!(
+            "WARNING: master key supplied via environment or command line.              Environment variables are readable by same-user processes and              often leak into logs and child processes. Prefer a 0600 key              file outside the vault directory, or a remote pellicle-vaultd."
+        );
         return decode_master_key_hex(hex_key).map_err(CliError::from_vault_error);
     }
+    warn_master_key_placement(key_file, vault_path);
     if key_file.exists() {
         let content = fs::read_to_string(key_file).map_err(|e| {
-            CliError::runtime(format!("Could not read master key file."))
+            CliError::runtime("Could not read master key file.".to_string())
                 .with_location(key_file.display().to_string())
                 .with_cause(e.to_string())
         })?;
@@ -602,21 +636,22 @@ fn load_or_create_master_key(
         .with_location(key_file.display().to_string())
         .with_hint("Run 'pellicle quickstart' for guided setup, or 'pellicle init' to create a local vault."));
     }
-    if let Some(parent) = key_file.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| CliError::runtime(format!("Failed creating key directory: {e}")))?;
-        }
-    }
     let key = generate_master_key();
-    fs::write(key_file, hex::encode(&*key))
-        .map_err(|e| CliError::runtime(format!("Failed writing master key: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(key_file, fs::Permissions::from_mode(0o600));
+    // O_EXCL create at 0600 inside a 0700 directory: never follow a
+    // planted symlink and never leave a window where the key file is
+    // readable by other local users.
+    match write_private_file_exclusive(key_file, hex::encode(&*key).as_bytes()) {
+        Ok(()) => Ok(key),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            // Another process created it first; load theirs so both
+            // processes agree on the key.
+            let content = fs::read_to_string(key_file).map_err(|e| {
+                CliError::runtime(format!("Could not read master key file: {e}"))
+            })?;
+            decode_master_key_hex(&content).map_err(CliError::from_vault_error)
+        }
+        Err(e) => Err(CliError::runtime(format!("Failed writing master key: {e}"))),
     }
-    Ok(key)
 }
 
 fn open_backend(
@@ -643,7 +678,7 @@ fn open_backend(
         return Ok(Arc::new(client));
     }
 
-    let key = load_or_create_master_key(&cli.master_key, &paths.key_file, false)?;
+    let key = load_or_create_master_key(&cli.master_key, &paths.key_file, false, Some(&paths.vault))?;
     ui.verbose(&format!("Opening encrypted vault {}", paths.vault.display()));
     let vault =
         LocalVault::open_or_create(&paths.vault, key).map_err(CliError::from_vault_error)?;
@@ -906,7 +941,7 @@ async fn run_cli(
             tls_cert,
             tls_key,
         } => {
-            let key = load_or_create_master_key(&cli.master_key, &paths.key_file, false)?;
+            let key = load_or_create_master_key(&cli.master_key, &paths.key_file, false, Some(&paths.vault))?;
             let vault: Arc<dyn VaultBackend> = Arc::new(
                 LocalVault::open_or_create(&paths.vault, key).map_err(CliError::from_vault_error)?,
             );
@@ -1142,7 +1177,7 @@ async fn run_cli(
                 .await
                 .map_err(CliError::from_vault_error)?;
             let mut rendered = String::new();
-            rendered.push_str("# Pellicle placeholder .env — safe dummy tokens only, zero real secrets\n");
+            rendered.push_str("# Pellicle placeholder .env: safe dummy tokens only, zero real secrets\n");
             for (k, v) in &env_map {
                 rendered.push_str(&format!("{k}={v}\n"));
             }
@@ -1442,6 +1477,7 @@ async fn run_cli(
             lease_failure_mode,
             http_proxy,
             ca_cert_path,
+            pass_env,
             command,
         } => {
             let cmd = command[0].clone();
@@ -1457,6 +1493,8 @@ async fn run_cli(
                         lease_token,
                         exfil_mode: exfil_mode.into(),
                         lease_failure_mode: lease_failure_mode.into(),
+                        pass_env,
+                        ..Default::default()
                     },
                     &cmd,
                     &args,
@@ -1497,6 +1535,7 @@ async fn run_cli(
                         lease_token,
                         exfil_mode: exfil_mode.into(),
                         lease_failure_mode: lease_failure_mode.into(),
+                        ..Default::default()
                     },
                     &upstream,
                     None,
@@ -1516,6 +1555,7 @@ async fn run_cli(
             agent,
             no_ca_env,
             exfil_mode,
+            pass_env,
             command,
         } => {
             runtime::run_with_pellicle(
@@ -1530,6 +1570,7 @@ async fn run_cli(
                     agent,
                     no_ca_env,
                     exfil_mode: exfil_mode.into(),
+                    pass_env,
                     command,
                 },
             )
@@ -1543,6 +1584,7 @@ async fn run_cli(
             no_ca_env,
             dns,
             keep,
+            pass_env,
             command,
         } => {
             runtime::run_sandbox(
@@ -1557,6 +1599,7 @@ async fn run_cli(
                     no_ca_env,
                     dns,
                     keep,
+                    pass_env,
                     command,
                 },
             )
@@ -1582,7 +1625,7 @@ async fn run_cli(
 fn show_welcome(ui: &Ui, profile: &str, paths: &EffectivePaths) {
     let initialized = paths.vault.exists() && paths.key_file.exists();
     safe_println(&format!(
-        "\n{} — Zero-trust credential proxy & MCP interceptor\n",
+        "\n{}: credential proxy & MCP interceptor\n",
         ui.bold("Pellicle")
     ));
     safe_println(&format!("  Profile: {}", ui.cyan(profile)));
@@ -1599,7 +1642,7 @@ fn show_welcome(ui: &Ui, profile: &str, paths: &EffectivePaths) {
     if !initialized {
         safe_println("  Get started:");
         safe_println(&format!("    {}  Guided interactive setup", ui.cyan("pellicle quickstart")));
-        safe_println(&format!("    {}    Hands-on sandbox walkthrough", ui.cyan("pellicle tutorial")));
+        safe_println(&format!("    {}    Hands-on walkthrough", ui.cyan("pellicle tutorial")));
     } else {
         safe_println("  Common commands:");
         safe_println(&format!("    {}       Add a host-pinned secret", ui.cyan("pellicle secret add")));
@@ -1647,9 +1690,9 @@ fn run_init(
     }
 
     let sp = ui.spinner("Initializing encrypted vault and Root CA...");
-    let key = load_or_create_master_key(&cli.master_key, &paths.key_file, true)?;
+    let key = load_or_create_master_key(&cli.master_key, &paths.key_file, true, Some(&paths.vault))?;
     let _vault = LocalVault::open_or_create(&paths.vault, key).map_err(CliError::from_vault_error)?;
-    fs::create_dir_all(ca_dir)
+    ensure_private_dir(ca_dir)
         .map_err(|e| CliError::runtime(format!("Failed creating CA directory: {e}")))?;
 
     if force || !ca_cert.exists() || !ca_key.exists() {
@@ -1657,13 +1700,8 @@ fn run_init(
             .map_err(|e| CliError::runtime(format!("Failed generating Root CA: {e}")))?;
         fs::write(&ca_cert, ca.cert_pem())
             .map_err(|e| CliError::runtime(format!("Failed writing CA cert: {e}")))?;
-        fs::write(&ca_key, ca.key_pem())
+        write_private_file(&ca_key, ca.key_pem().as_bytes())
             .map_err(|e| CliError::runtime(format!("Failed writing CA key: {e}")))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&ca_key, fs::Permissions::from_mode(0o600));
-        }
     }
     sp.finish();
 
@@ -1685,14 +1723,14 @@ async fn run_quickstart(
         return Err(CliError::usage("quickstart is an interactive setup wizard.")
             .with_hint("Use 'pellicle init', 'pellicle secret add', and 'pellicle lease issue' in scripts."));
     }
-    safe_println(&format!("\n{} — Guided setup\n", ui.bold("Welcome to Pellicle")));
+    safe_println(&format!("\n{}: guided setup\n", ui.bold("Welcome to Pellicle")));
 
     let choice = ui.prompt_select(
         "Which profile would you like to configure?",
         &[
             ("Development", "Local encrypted vault (.pellicle/vault.enc) + local CA"),
             ("Production", "Dedicated .pellicle/prod.vault + strict profile"),
-            ("Isolated Worker", "Point to a remote pellicle-vaultd (zero vault on worker box)"),
+            ("Remote vaultd worker", "Point to a remote pellicle-vaultd (no vault on worker box; the real trust boundary)"),
         ],
         0,
     )?;
@@ -1760,11 +1798,11 @@ async fn run_quickstart(
     if profile_cfg.remote_vault.is_none() {
         let vault_path = PathBuf::from(profile_cfg.vault.take().unwrap_or_else(|| ".pellicle/vault.enc".into()));
         let key_path = PathBuf::from(profile_cfg.key_file.take().unwrap_or_else(|| ".pellicle/master.key".into()));
-        let key = load_or_create_master_key(&None, &key_path, true)?;
+        let key = load_or_create_master_key(&None, &key_path, true, Some(&vault_path))?;
         let vault = LocalVault::open_or_create(&vault_path, key).map_err(CliError::from_vault_error)?;
 
         let ca_dir = PathBuf::from(".pellicle");
-        fs::create_dir_all(&ca_dir)
+        ensure_private_dir(&ca_dir)
             .map_err(|e| CliError::runtime(format!("Create .pellicle dir failed: {e}")))?;
         let ca_crt = ca_dir.join("ca.crt");
         let ca_key = ca_dir.join("ca.key");
@@ -1773,13 +1811,8 @@ async fn run_quickstart(
                 .map_err(|e| CliError::runtime(format!("Generate CA failed: {e}")))?;
             fs::write(&ca_crt, ca.cert_pem())
                 .map_err(|e| CliError::runtime(format!("Write ca.crt failed: {e}")))?;
-            fs::write(&ca_key, ca.key_pem())
+            write_private_file(&ca_key, ca.key_pem().as_bytes())
                 .map_err(|e| CliError::runtime(format!("Write ca.key failed: {e}")))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&ca_key, fs::Permissions::from_mode(0o600));
-            }
         }
         ui.success("Vault and local Root CA ready.");
 
@@ -1841,10 +1874,10 @@ async fn run_quickstart(
 
 async fn run_tutorial(ui: &Ui) -> Result<(), CliError> {
     safe_println(&format!(
-        "\n{} — Interactive Sandbox Walkthrough\n",
+        "\n{}: interactive walkthrough\n",
         ui.bold("Pellicle Tutorial")
     ));
-    safe_println("  This runs entirely in memory—no files or network sockets are touched.\n");
+    safe_println("  This runs entirely in memory: no files or network sockets are touched.\n");
 
     let vault = LocalVault::in_memory();
     let real = "sk-live-DEMO-SECRET-999";

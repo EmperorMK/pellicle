@@ -2,8 +2,8 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use pellicle_core::{
     apply_swaps_to_bytes, find_placeholders_in_bytes, install_pq_provider, now_unix_secs,
-    scrub_secrets_in_bytes, AuditEvent, AuditEventKind, AuthorizedSwap, DenialReason, ExfilMode,
-    LeaseFailureMode, ResolveRequest, TargetContext, VaultBackend,
+    sanitize_child_env, scrub_secrets_in_bytes, AuditEvent, AuditEventKind, AuthorizedSwap,
+    DenialReason, ExfilMode, LeaseFailureMode, ResolveRequest, TargetContext, VaultBackend,
 };
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use http::{Request, Response, StatusCode};
@@ -31,6 +31,22 @@ pub struct McpInterceptorConfig {
     pub lease_token: Option<String>,
     pub exfil_mode: ExfilMode,
     pub lease_failure_mode: LeaseFailureMode,
+    /// Extra environment variable names to pass to a stdio MCP child.
+    /// The child environment is otherwise built from an allowlist, and
+    /// credential shaped names are refused even when listed here.
+    pub pass_env: Vec<String>,
+}
+
+impl Default for McpInterceptorConfig {
+    fn default() -> Self {
+        Self {
+            server_id: String::new(),
+            lease_token: None,
+            exfil_mode: ExfilMode::PassthroughDummy,
+            lease_failure_mode: LeaseFailureMode::FailClosed,
+            pass_env: Vec::new(),
+        }
+    }
 }
 
 pub enum InterceptOutcome {
@@ -385,7 +401,15 @@ pub async fn run_stdio_mcp_wrapper(
     proxy_env: Option<(&str, Option<&str>)>,
 ) -> Result<i32> {
     let mut cmd = Command::new(command);
-    cmd.args(args)
+    // Never inherit the parent environment: it may hold the master key,
+    // vault or lease tokens, or real secrets. Start from an allowlist.
+    let (child_env, refused) = sanitize_child_env(&cfg.pass_env);
+    for name in &refused {
+        warn!("refusing to pass credential shaped env var {name} to MCP child");
+    }
+    cmd.env_clear()
+        .envs(child_env)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());

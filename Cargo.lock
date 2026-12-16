@@ -1027,6 +1027,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "hex",
+ "libc",
  "pellicle-core",
  "pellicle-mcp",
  "pellicle-proxy",

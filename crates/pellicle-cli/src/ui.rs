@@ -299,7 +299,7 @@ impl Ui {
                 "  {marker} [{}] {} {}",
                 idx + 1,
                 title,
-                self.dim(&format!("— {desc}"))
+                self.dim(&format!(": {desc}"))
             );
         }
         eprint!(
@@ -628,7 +628,7 @@ impl CliError {
                 .with_cause(detail.clone()),
             VaultError::Transport(detail) => Self::network("Could not reach remote pellicle-vaultd.")
                 .with_hint("Check that pellicle-vaultd is running and --remote-vault / --vault-ca are valid.")
-                .with_recovery("If your connection dropped mid-setup, re-run the command safely—vault writes are atomic.")
+                .with_recovery("If your connection dropped mid-setup, re-run the command safely: vault writes are atomic.")
                 .with_cause(detail.clone()),
             VaultError::Storage(detail) => Self::runtime("Vault storage operation failed.")
                 .with_recovery("Your previous vault file was preserved via atomic rename; check file permissions and disk space.")

@@ -8,7 +8,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+pub mod local_isolation;
 pub mod tls;
+
+pub use local_isolation::{
+    ensure_private_dir, ensure_private_parent, is_sensitive_env_name, same_directory,
+    sanitize_child_env, sanitize_child_env_from, write_private_file,
+    write_private_file_exclusive, CHILD_ENV_ALLOWLIST, CHILD_ENV_HARD_DENY,
+};
 
 pub use tls::install_pq_provider;
 

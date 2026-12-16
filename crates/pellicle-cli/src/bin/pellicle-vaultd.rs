@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use pellicle_core::VaultBackend;
+use pellicle_core::{same_directory, write_private_file_exclusive, VaultBackend};
 use pellicle_vault::{
     decode_master_key_hex, generate_master_key, start_vault_server, LocalVault, VaultServerConfig,
 };
@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 #[command(
     name = "pellicle-vaultd",
     version,
-    about = "Standalone Pellicle Vault & Capability Lease daemon for isolated container architectures"
+    about = "Standalone Pellicle Vault & Capability Lease daemon; run it on a separate trusted host so it is the trust boundary"
 )]
 struct Args {
     #[arg(long, default_value = "127.0.0.1:8900")]
@@ -55,25 +55,25 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    if same_directory(&args.key_file, &args.vault) {
+        eprintln!(
+            "WARNING: master key {} sits beside the vault {} it decrypts.              Anyone who can read that directory can decrypt every secret.              Keep vaultd state on a host the agent cannot read.",
+            args.key_file.display(),
+            args.vault.display()
+        );
+    }
     let key = if let Some(hex_key) = &args.master_key {
+        eprintln!(
+            "WARNING: master key supplied via environment or command line.              Prefer a 0600 key file outside the vault directory."
+        );
         decode_master_key_hex(hex_key)?
     } else if args.key_file.exists() {
         let s = fs::read_to_string(&args.key_file)
             .with_context(|| format!("read key file {}", args.key_file.display()))?;
         decode_master_key_hex(&s)?
     } else if args.init_if_missing {
-        if let Some(parent) = args.key_file.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
         let k = generate_master_key();
-        fs::write(&args.key_file, hex::encode(&*k))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&args.key_file, fs::Permissions::from_mode(0o600));
-        }
+        write_private_file_exclusive(&args.key_file, hex::encode(&*k).as_bytes())?;
         k
     } else {
         bail!(

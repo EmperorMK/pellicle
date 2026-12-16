@@ -84,6 +84,7 @@ async fn e2e_stdio_mcp_pinning_swap_and_scrub() {
                 lease_token: Some(lease.lease_token.clone()),
                 exfil_mode: ExfilMode::PassthroughDummy,
                 lease_failure_mode: LeaseFailureMode::FailClosed,
+                ..Default::default()
             },
             BufReader::new(interceptor_agent_read),
             interceptor_agent_write,
@@ -237,6 +238,7 @@ async fn e2e_http_mcp_proxy() {
                 lease_token: Some(lease.lease_token.clone()),
                 exfil_mode: ExfilMode::PassthroughDummy,
                 lease_failure_mode: LeaseFailureMode::FailClosed,
+                ..Default::default()
             },
             &upstream_url,
             None,
