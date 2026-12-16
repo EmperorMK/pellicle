@@ -168,6 +168,23 @@ can read, including local Pellicle state. It does not isolate a hostile
 same-user process. The name is kept for compatibility; treat it as
 egress shaping.
 
+Cleanup is tracked per resource: namespace and veth names carry
+random suffixes (a stale namespace or reused pid cannot collide),
+only resources this run created are removed, the MASQUERADE rule is
+deleted with the exact child /32 it was added with, `ip_forward`
+is reference counted across concurrent sandboxes and restored by
+the last one out, and processes left in the namespace (including
+orphan grandchildren that escaped the process group) are killed
+before the namespace is deleted. SIGINT and SIGTERM during setup
+or while the child runs still run cleanup. A SIGKILLed pellicle
+cannot clean up its namespace, veth, or NAT rule; the child still
+gets SIGTERM via the parent-death signal, and the random names
+keep the leftovers from colliding with later runs. The same
+process-group cleanup applies to `pellicle run` and `mcp-wrap`:
+grandchildren do not outlive the leader, and the MCP bridge stops
+instead of hanging when the client closes stdin and the server
+ignores EOF.
+
 ## MCP identity binding
 
 An MCP pin can be bound to the exact server identity recorded at

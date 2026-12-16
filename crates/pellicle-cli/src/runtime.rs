@@ -80,8 +80,12 @@ async fn wait_child_or_signal(child: &mut tokio::process::Child) -> Result<i32, 
     #[cfg(not(unix))]
     let sigterm_fut = std::future::pending::<()>();
 
+    let child_pid = child.id();
     tokio::select! {
         status = child.wait() => {
+            // The leader exited; grandchildren in its process group
+            // must not outlive the lease. Terminate any remainder.
+            kill_remaining_group(child_pid).await;
             match status {
                 Ok(st) => Ok(st.code().unwrap_or(1)),
                 Err(e) => Err(e.to_string()),
@@ -98,6 +102,42 @@ async fn wait_child_or_signal(child: &mut tokio::process::Child) -> Result<i32, 
     }
 }
 
+/// True when a process group still has members.
+#[cfg(unix)]
+fn group_alive(pid: u32) -> bool {
+    unsafe { libc::kill(-(pid as libc::pid_t), 0) == 0 }
+}
+
+/// Terminates any processes left in the child's process group after
+/// the leader has exited: SIGTERM, brief grace, SIGKILL. A
+/// grandchild that called setsid escapes the group; sandbox mode
+/// additionally kills by network namespace membership.
+async fn kill_remaining_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    {
+        let Some(pid) = pid else { return };
+        if !group_alive(pid) {
+            return;
+        }
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+        }
+        for _ in 0..10 {
+            if !group_alive(pid) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
 async fn terminate_child_group(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     {
@@ -106,20 +146,41 @@ async fn terminate_child_group(child: &mut tokio::process::Child) {
             unsafe {
                 libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
             }
-            // Brief grace period, then force kill the group.
+            // Brief grace period, then force kill the group. The
+            // leader exiting during grace does not end cleanup:
+            // grandchildren may still be alive in the group.
             let grace = tokio::time::sleep(std::time::Duration::from_millis(500));
             tokio::pin!(grace);
             tokio::select! {
-                _ = child.wait() => return,
+                _ = child.wait() => {}
                 _ = &mut grace => {}
             }
-            unsafe {
-                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-            }
+            kill_remaining_group(Some(pid)).await;
+            let _ = child.wait().await;
+            return;
         }
     }
     let _ = child.kill().await;
     let _ = child.wait().await;
+}
+
+/// Asks the kernel to SIGTERM the child if this process dies, so a
+/// killed pellicle does not leave an orphaned agent holding a lease
+/// environment. Linux only; a no-op elsewhere.
+pub fn set_parent_death_signal(cmd: &mut tokio::process::Command) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cmd;
+    }
 }
 
 /// Writes ca-bundle.crt next to the Pellicle CA: system roots plus the Pellicle
@@ -404,15 +465,25 @@ pub async fn run_with_pellicle(
         .await
     });
 
-    let placeholder_env = vault
-        .render_placeholder_env()
-        .await
-        .map_err(CliError::from_vault_error)?;
+    let placeholder_env = match vault.render_placeholder_env().await {
+        Ok(env) => env,
+        Err(e) => {
+            proxy_task.abort();
+            let _ = vault
+                .revoke_lease(
+                    &lease.lease_id,
+                    Some("placeholder render failed".to_string()),
+                )
+                .await;
+            return Err(CliError::from_vault_error(e));
+        }
+    };
     let mut cmd = tokio::process::Command::new(&command[0]);
     apply_sanitized_env(&mut cmd, &opts.pass_env, ui);
     cmd.args(&command[1..]);
     #[cfg(unix)]
     cmd.process_group(0);
+    set_parent_death_signal(&mut cmd);
     for (k, v) in &placeholder_env {
         cmd.env(k, v);
     }
@@ -561,7 +632,13 @@ fn first_nameserver() -> Option<String> {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("nameserver") {
             let addr = rest.trim();
-            if !addr.is_empty() && !addr.starts_with("127.") && addr != "::1" {
+            // Only a bare IP literal is ever written into the
+            // namespace resolv.conf; anything else could inject
+            // extra resolv.conf directives.
+            if addr.parse::<std::net::Ipv4Addr>().is_ok()
+                && !addr.starts_with("127.")
+                && addr != "::1"
+            {
                 return Some(addr.to_string());
             }
         }
@@ -569,37 +646,226 @@ fn first_nameserver() -> Option<String> {
     None
 }
 
+/// Random sandbox identity: namespace and veth names carry 48 bits
+/// of randomness on top of the pid, so a stale namespace from a
+/// crashed run or a reused pid cannot collide with a new sandbox,
+/// and cleanup never deletes another sandbox's resources. Veth
+/// names stay within the 15 byte interface name limit.
 #[cfg(target_os = "linux")]
-fn cleanup_sandbox(
-    ns: &str,
-    host_veth: &str,
-    // The exact source the MASQUERADE rule was added with (child /32).
-    // Deleting with any other CIDR silently leaves the rule behind.
-    masquerade_source: &str,
-    fwd_path: &str,
-    fwd_prev: &str,
-    keep: bool,
-) {
-    sh_ignore(
-        "iptables",
-        &[
-            "-t",
-            "nat",
-            "-D",
-            "POSTROUTING",
-            "-s",
-            masquerade_source,
-            "-j",
-            "MASQUERADE",
-        ],
-    );
-    let _ = fs::write(fwd_path, fwd_prev);
-    if keep {
+struct SandboxIdentity {
+    ns: String,
+    host_veth: String,
+    peer_veth: String,
+    host_ip: String,
+    child_ip: String,
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_identity() -> SandboxIdentity {
+    use std::io::Read;
+    let mut random = [0u8; 6];
+    let _ = fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut random));
+    let suffix = hex::encode(random);
+    let pid = std::process::id();
+    // 10.64.0.0/10-ish space with two random octets: concurrent
+    // sandboxes sharing a /24 (and proxy address) is negligible,
+    // and bind failure is reported rather than silently shared.
+    let a = 64 + (random[0] % 64);
+    let b = random[1];
+    SandboxIdentity {
+        ns: format!("pp-{pid}-{suffix}"),
+        host_veth: format!("pph{}", &suffix[..8]),
+        peer_veth: format!("ppp{}", &suffix[..8]),
+        host_ip: format!("10.{a}.{b}.1"),
+        child_ip: format!("10.{a}.{b}.2"),
+    }
+}
+
+/// The exact MASQUERADE source: the child address as a /32. Setup
+/// adds the rule with this string and cleanup deletes with the same
+/// string; any other CIDR would silently leave the rule behind.
+#[cfg(target_os = "linux")]
+fn masquerade_source(child_ip: &str) -> String {
+    format!("{child_ip}/32")
+}
+
+/// Reference-counted ip_forward handling. Concurrent sandboxes must
+/// not restore the previous value while another still needs
+/// forwarding, and the last one out restores what the first found.
+/// State lives in /run/pellicle under an flock.
+#[cfg(target_os = "linux")]
+fn ip_forward_acquire(fwd_path: &str) -> Result<String, CliError> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::fd::AsRawFd;
+    let dir = Path::new("/run/pellicle");
+    let _ = fs::create_dir_all(dir);
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("ip_forward.state"))
+        .map_err(|e| CliError::runtime(format!("Could not open ip_forward state: {e}")))?;
+    unsafe {
+        libc::flock(file.as_raw_fd(), libc::LOCK_EX);
+    }
+    let mut raw = String::new();
+    let _ = file.read_to_string(&mut raw);
+    let mut parts = raw.split_whitespace();
+    let count: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let prev = parts.next().unwrap_or("").to_string();
+    let prev = if count == 0 {
+        fs::read_to_string(fwd_path)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    } else {
+        prev
+    };
+    fs::write(fwd_path, "1")
+        .map_err(|e| CliError::runtime(format!("Could not enable ip_forward: {e}")))?;
+    file.set_len(0).ok();
+    file.seek(SeekFrom::Start(0)).ok();
+    let _ = write!(file, "{} {}", count + 1, prev);
+    let _ = file.sync_all();
+    Ok(prev)
+}
+
+#[cfg(target_os = "linux")]
+fn ip_forward_release(fwd_path: &str, prev: &str) {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::fd::AsRawFd;
+    let path = Path::new("/run/pellicle/ip_forward.state");
+    let Ok(mut file) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+    else {
+        let _ = fs::write(fwd_path, prev);
+        return;
+    };
+    unsafe {
+        libc::flock(file.as_raw_fd(), libc::LOCK_EX);
+    }
+    let mut raw = String::new();
+    let _ = file.read_to_string(&mut raw);
+    let mut parts = raw.split_whitespace();
+    let count: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let stored_prev = parts.next().unwrap_or(prev).to_string();
+    if count <= 1 {
+        let _ = fs::write(fwd_path, &stored_prev);
+        file.set_len(0).ok();
+        file.seek(SeekFrom::Start(0)).ok();
+        let _ = write!(file, "0 {}", stored_prev);
+    } else {
+        file.set_len(0).ok();
+        file.seek(SeekFrom::Start(0)).ok();
+        let _ = write!(file, "{} {}", count - 1, stored_prev);
+    }
+    let _ = file.sync_all();
+}
+
+/// Kills every process still in the namespace, including orphan
+/// grandchildren that escaped the process group with setsid.
+/// Deleting the namespace alone would leave them running with
+/// lease environment variables.
+#[cfg(target_os = "linux")]
+fn kill_namespace_processes(ns: &str) {
+    let Ok(out) = std::process::Command::new("ip")
+        .args(["netns", "pids", ns])
+        .output()
+    else {
+        return;
+    };
+    let pids: Vec<i32> = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .filter(|pid| *pid > 1 && *pid != std::process::id() as i32)
+        .collect();
+    if pids.is_empty() {
         return;
     }
-    sh_ignore("ip", &["link", "del", host_veth]);
-    sh_ignore("ip", &["netns", "del", ns]);
-    let _ = fs::remove_dir_all(PathBuf::from("/etc/netns").join(ns));
+    for pid in &pids {
+        unsafe {
+            libc::kill(*pid, libc::SIGTERM);
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    for pid in &pids {
+        unsafe {
+            if libc::kill(*pid, 0) == 0 {
+                libc::kill(*pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// Tracks exactly which sandbox resources this run created, so
+/// cleanup removes only its own namespace, veth, MASQUERADE rule,
+/// and ip_forward reference, even when setup failed partway.
+#[cfg(target_os = "linux")]
+struct SandboxCleanup {
+    ns: String,
+    host_veth: String,
+    masquerade_source: String,
+    fwd_path: String,
+    fwd_prev: String,
+    keep: bool,
+    ns_created: bool,
+    veth_created: bool,
+    masquerade_added: bool,
+    forward_acquired: bool,
+    done: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl SandboxCleanup {
+    fn cleanup(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        if self.masquerade_added {
+            sh_ignore(
+                "iptables",
+                &[
+                    "-t",
+                    "nat",
+                    "-D",
+                    "POSTROUTING",
+                    "-s",
+                    &self.masquerade_source,
+                    "-j",
+                    "MASQUERADE",
+                ],
+            );
+        }
+        if self.forward_acquired {
+            ip_forward_release(&self.fwd_path, &self.fwd_prev);
+        }
+        if self.keep {
+            return;
+        }
+        if self.ns_created {
+            kill_namespace_processes(&self.ns);
+        }
+        if self.veth_created {
+            sh_ignore("ip", &["link", "del", &self.host_veth]);
+        }
+        if self.ns_created {
+            sh_ignore("ip", &["netns", "del", &self.ns]);
+            let _ = fs::remove_dir_all(PathBuf::from("/etc/netns").join(&self.ns));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SandboxCleanup {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
 }
 
 pub async fn run_sandbox(
@@ -651,6 +917,36 @@ async fn run_sandbox_linux(
             CliError::usage("No command given.").with_hint("Usage: pellicle sandbox -- <cmd...>")
         );
     }
+    // Watch for SIGINT/SIGTERM from here on. Registering the
+    // handlers stops the default kill, so a signal during the
+    // synchronous setup below is noticed afterwards and cleanup
+    // still runs instead of leaking the namespace, veth, and NAT
+    // rule. wait_child_or_signal handles signals once the child
+    // is running.
+    let signal_code = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+    {
+        let signal_code = signal_code.clone();
+        tokio::spawn(async move {
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            let sigterm_fut = async {
+                match sigterm.as_mut() {
+                    Some(sig) => {
+                        sig.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    signal_code.store(130, std::sync::atomic::Ordering::SeqCst);
+                }
+                _ = sigterm_fut => {
+                    signal_code.store(143, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+    }
     let secret_ids = if opts.secrets.is_empty() {
         vault
             .list_secrets()
@@ -680,6 +976,55 @@ async fn run_sandbox_linux(
         Some(build_ca_bundle(ca_cert)?)
     };
 
+    // Validate DNS before anything is created: only a bare IPv4
+    // literal is ever written into the namespace resolv.conf, so a
+    // crafted value cannot inject extra resolv.conf directives.
+    let dns = match &opts.dns {
+        Some(dns) => {
+            if dns.parse::<std::net::Ipv4Addr>().is_err() {
+                return Err(CliError::usage(format!(
+                    "--dns '{dns}' is not a valid IPv4 address."
+                )));
+            }
+            dns.clone()
+        }
+        None => first_nameserver().unwrap_or_else(|| "1.1.1.1".to_string()),
+    };
+    // Random identity, checked against existing namespaces and
+    // interfaces so a stale sandbox or reused pid cannot collide.
+    let identity = {
+        let mut chosen = None;
+        for _ in 0..16 {
+            let candidate = sandbox_identity();
+            let ns_taken = Path::new("/run/netns").join(&candidate.ns).exists()
+                || Path::new("/var/run/netns").join(&candidate.ns).exists();
+            let veth_taken = Path::new("/sys/class/net")
+                .join(&candidate.host_veth)
+                .exists()
+                || Path::new("/sys/class/net")
+                    .join(&candidate.peer_veth)
+                    .exists();
+            if !ns_taken && !veth_taken {
+                chosen = Some(candidate);
+                break;
+            }
+        }
+        match chosen {
+            Some(identity) => identity,
+            None => {
+                return Err(CliError::runtime(
+                    "Could not find a free sandbox namespace identity.",
+                ))
+            }
+        }
+    };
+    let ns = identity.ns;
+    let host_veth = identity.host_veth;
+    let peer_veth = identity.peer_veth;
+    let host_ip = identity.host_ip;
+    let child_ip = identity.child_ip;
+    let child_net = masquerade_source(&child_ip);
+
     let lease = vault
         .issue_lease(IssueLeaseInput {
             agent_id: opts.agent.clone(),
@@ -693,37 +1038,36 @@ async fn run_sandbox_linux(
         .await
         .map_err(CliError::from_vault_error)?;
 
-    let pid = std::process::id();
-    let ns = format!("pp-{pid}");
-    let host_veth = format!("pph{pid}");
-    let peer_veth = format!("ppp{pid}");
-    let octet = (pid % 200 + 1) as u8;
-    let host_ip = format!("10.213.{octet}.1");
-    let child_ip = format!("10.213.{octet}.2");
     let host_cidr = format!("{host_ip}/24");
     let child_cidr = format!("{child_ip}/24");
-    let child_net = format!("{child_ip}/32");
     let proxy_port: u16 = 8801;
     let proxy_addr = format!("{host_ip}:{proxy_port}");
-    let dns = opts
-        .dns
-        .clone()
-        .or_else(first_nameserver)
-        .unwrap_or_else(|| "1.1.1.1".to_string());
     let fwd_path = "/proc/sys/net/ipv4/ip_forward";
-    let fwd_prev = fs::read_to_string(fwd_path)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let mut sandbox_cleanup = SandboxCleanup {
+        ns: ns.clone(),
+        host_veth: host_veth.clone(),
+        masquerade_source: child_net.clone(),
+        fwd_path: fwd_path.to_string(),
+        fwd_prev: String::new(),
+        keep: opts.keep,
+        ns_created: false,
+        veth_created: false,
+        masquerade_added: false,
+        forward_acquired: false,
+        done: false,
+    };
 
     let setup_result: Result<(), CliError> = (|| {
+        let cleanup = &mut sandbox_cleanup;
         sh("ip", &["netns", "add", &ns])?;
+        cleanup.ns_created = true;
         sh(
             "ip",
             &[
                 "link", "add", &host_veth, "type", "veth", "peer", "name", &peer_veth,
             ],
         )?;
+        cleanup.veth_created = true;
         sh("ip", &["link", "set", &peer_veth, "netns", &ns])?;
         sh("ip", &["addr", "add", &host_cidr, "dev", &host_veth])?;
         sh("ip", &["link", "set", &host_veth, "up"])?;
@@ -759,10 +1103,25 @@ async fn run_sandbox_linux(
         fs::create_dir_all(&ns_dir).map_err(|e| {
             CliError::runtime(format!("Could not create {}: {e}", ns_dir.display()))
         })?;
-        fs::write(ns_dir.join("resolv.conf"), format!("nameserver {dns}\n"))
-            .map_err(|e| CliError::runtime(format!("Could not write resolv.conf for {ns}: {e}")))?;
-        fs::write(fwd_path, "1")
-            .map_err(|e| CliError::runtime(format!("Could not enable ip_forward: {e}")))?;
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut resolv = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o644)
+                .open(ns_dir.join("resolv.conf"))
+                .map_err(|e| {
+                    CliError::runtime(format!("Could not write resolv.conf for {ns}: {e}"))
+                })?;
+            resolv
+                .write_all(format!("nameserver {dns}\n").as_bytes())
+                .map_err(|e| {
+                    CliError::runtime(format!("Could not write resolv.conf for {ns}: {e}"))
+                })?;
+        }
+        cleanup.fwd_prev = ip_forward_acquire(fwd_path)?;
+        cleanup.forward_acquired = true;
         sh(
             "iptables",
             &[
@@ -776,6 +1135,7 @@ async fn run_sandbox_linux(
                 "MASQUERADE",
             ],
         )?;
+        cleanup.masquerade_added = true;
         let port = proxy_port.to_string();
         sh(
             "ip",
@@ -806,17 +1166,29 @@ async fn run_sandbox_linux(
         Ok(())
     })();
     if let Err(e) = setup_result {
-        cleanup_sandbox(&ns, &host_veth, &child_net, fwd_path, &fwd_prev, opts.keep);
+        sandbox_cleanup.cleanup();
         let _ = vault
             .revoke_lease(&lease.lease_id, Some("sandbox setup failed".to_string()))
             .await;
         return Err(e);
     }
 
+    // Let the signal watcher run, then honor a signal that arrived
+    // during setup instead of starting the child.
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let pending_signal = signal_code.load(std::sync::atomic::Ordering::SeqCst);
+    if pending_signal != 0 {
+        sandbox_cleanup.cleanup();
+        let _ = vault
+            .revoke_lease(&lease.lease_id, Some("sandbox interrupted".to_string()))
+            .await;
+        std::process::exit(pending_signal);
+    }
+
     let listener = match TcpListener::bind((host_ip.as_str(), proxy_port)).await {
         Ok(l) => l,
         Err(e) => {
-            cleanup_sandbox(&ns, &host_veth, &child_net, fwd_path, &fwd_prev, opts.keep);
+            sandbox_cleanup.cleanup();
             let _ = vault
                 .revoke_lease(
                     &lease.lease_id,
@@ -852,10 +1224,20 @@ async fn run_sandbox_linux(
         .await
     });
 
-    let placeholder_env = vault
-        .render_placeholder_env()
-        .await
-        .map_err(CliError::from_vault_error)?;
+    let placeholder_env = match vault.render_placeholder_env().await {
+        Ok(env) => env,
+        Err(e) => {
+            proxy_task.abort();
+            sandbox_cleanup.cleanup();
+            let _ = vault
+                .revoke_lease(
+                    &lease.lease_id,
+                    Some("sandbox placeholder render failed".to_string()),
+                )
+                .await;
+            return Err(CliError::from_vault_error(e));
+        }
+    };
     let invoker = invoking_user();
     let mut cmd = tokio::process::Command::new("ip");
     apply_sanitized_env(&mut cmd, &opts.pass_env, ui);
@@ -888,6 +1270,7 @@ async fn run_sandbox_linux(
     }
     cmd.args(&opts.command);
     cmd.process_group(0);
+    set_parent_death_signal(&mut cmd);
     for (k, v) in &placeholder_env {
         cmd.env(k, v);
     }
@@ -906,7 +1289,7 @@ async fn run_sandbox_linux(
         Ok(c) => c,
         Err(e) => {
             proxy_task.abort();
-            cleanup_sandbox(&ns, &host_veth, &child_net, fwd_path, &fwd_prev, opts.keep);
+            sandbox_cleanup.cleanup();
             let _ = vault
                 .revoke_lease(&lease.lease_id, Some("sandbox spawn failed".to_string()))
                 .await;
@@ -925,7 +1308,7 @@ async fn run_sandbox_linux(
         }
         Err(e) => {
             proxy_task.abort();
-            cleanup_sandbox(&ns, &host_veth, &child_net, fwd_path, &fwd_prev, opts.keep);
+            sandbox_cleanup.cleanup();
             let _ = vault
                 .revoke_lease(&lease.lease_id, Some("sandbox wait failed".to_string()))
                 .await;
@@ -936,7 +1319,7 @@ async fn run_sandbox_linux(
     };
 
     proxy_task.abort();
-    cleanup_sandbox(&ns, &host_veth, &child_net, fwd_path, &fwd_prev, opts.keep);
+    sandbox_cleanup.cleanup();
     let _ = vault
         .revoke_lease(
             &lease.lease_id,
@@ -945,4 +1328,97 @@ async fn run_sandbox_linux(
         .await;
     ui.info(&format!("Revoked lease {}.", lease.lease_id));
     std::process::exit(exit_code);
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_identity_is_random_and_within_limits() {
+        let a = sandbox_identity();
+        let b = sandbox_identity();
+        assert_ne!(a.ns, b.ns, "namespace names must not collide by pid");
+        assert!(a.host_veth.len() <= 15, "veth name over kernel limit");
+        assert!(a.peer_veth.len() <= 15, "veth name over kernel limit");
+        assert_ne!(a.host_veth, a.peer_veth);
+        assert!(a.host_ip.ends_with(".1"));
+        assert!(a.child_ip.ends_with(".2"));
+        assert_eq!(
+            a.host_ip.rsplit_once('.').unwrap().0,
+            a.child_ip.rsplit_once('.').unwrap().0,
+            "host and child share a /24"
+        );
+        // The MASQUERADE rule is added and deleted with exactly
+        // this /32 source; any other CIDR leaves the rule behind.
+        assert_eq!(masquerade_source(&a.child_ip), format!("{}/32", a.child_ip));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanup_with_nothing_created_is_a_noop() {
+        let mut cleanup = SandboxCleanup {
+            ns: "pp-nonexistent-test".into(),
+            host_veth: "pphnonexist".into(),
+            masquerade_source: "10.64.0.2/32".into(),
+            fwd_path: "/proc/sys/net/ipv4/ip_forward".into(),
+            fwd_prev: "0".into(),
+            keep: false,
+            ns_created: false,
+            veth_created: false,
+            masquerade_added: false,
+            forward_acquired: false,
+            done: false,
+        };
+        cleanup.cleanup();
+        cleanup.cleanup();
+        assert!(cleanup.done);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grandchildren_do_not_outlive_the_leader() {
+        let dir =
+            std::env::temp_dir().join(format!("pellicle-grandchild-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let pid_file = dir.join("grandchild.pid");
+        let script = format!("sleep 30 & echo $! > {}; exit 0", pid_file.display());
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", &script]);
+        cmd.process_group(0);
+        let mut child = cmd.spawn().unwrap();
+        let code = wait_child_or_signal(&mut child).await.unwrap();
+        assert_eq!(code, 0);
+        let grandchild: i32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // The grandchild must be dead (gone or zombie awaiting
+        // reaping by init), not still sleeping.
+        let mut dead = false;
+        for _ in 0..40 {
+            let alive = unsafe { libc::kill(grandchild, 0) == 0 };
+            if !alive {
+                dead = true;
+                break;
+            }
+            if let Ok(stat) = fs::read_to_string(format!("/proc/{grandchild}/stat")) {
+                if stat
+                    .rsplit(')')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .starts_with('Z')
+                {
+                    dead = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(dead, "grandchild {grandchild} outlived the leader");
+    }
 }

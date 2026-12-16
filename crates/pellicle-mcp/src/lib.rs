@@ -695,7 +695,32 @@ where
         }
     });
 
-    let _ = tokio::join!(c2s_task, s2c_task);
+    // Whichever side ends first ends the session. If the client
+    // closes stdin, the server gets EOF on its stdin when the c2s
+    // task drops it; a server that ignores EOF gets a short grace
+    // period to flush a final response, then the bridge stops
+    // instead of hanging forever. If the server exits first, the
+    // client side is stopped immediately.
+    let mut c2s_task = c2s_task;
+    let mut s2c_task = s2c_task;
+    tokio::select! {
+        _ = &mut c2s_task => {
+            if tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                &mut s2c_task,
+            )
+            .await
+            .is_err()
+            {
+                s2c_task.abort();
+                let _ = s2c_task.await;
+            }
+        }
+        _ = &mut s2c_task => {
+            c2s_task.abort();
+            let _ = c2s_task.await;
+        }
+    }
     Ok(())
 }
 
@@ -787,9 +812,22 @@ pub async fn run_stdio_mcp_wrapper(
         }
     }
 
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(target_os = "linux")]
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.kill_on_drop(true);
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed spawning MCP server '{command}'"))?;
+    let child_pid = child.id();
     let child_stdin = child.stdin.take().context("missing child stdin")?;
     let child_stdout = child.stdout.take().context("missing child stdout")?;
     let child_stderr = child.stderr.take().context("missing child stderr")?;
@@ -822,7 +860,42 @@ pub async fn run_stdio_mcp_wrapper(
         scrub_cache,
     )
     .await?;
-    let status = child.wait().await?;
+    // The bridge is over: the server must not outlive it, and
+    // neither must grandchildren in its process group. SIGTERM the
+    // group, brief grace, then SIGKILL whatever remains.
+    #[cfg(unix)]
+    if let Some(pid) = child_pid {
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+        }
+    }
+    let status = match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
+        Ok(status) => status?,
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = child_pid {
+                unsafe {
+                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                }
+            }
+            let _ = child.kill().await;
+            child.wait().await?
+        }
+    };
+    // Leader reaped; sweep any grandchildren left in the group.
+    #[cfg(unix)]
+    if let Some(pid) = child_pid {
+        unsafe {
+            if libc::kill(-(pid as libc::pid_t), 0) == 0 {
+                libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if libc::kill(-(pid as libc::pid_t), 0) == 0 {
+                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                }
+            }
+        }
+    }
+    stderr_task.abort();
     let _ = stderr_task.await;
     Ok(status.code().unwrap_or(1))
 }
