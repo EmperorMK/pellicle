@@ -11,6 +11,7 @@ async-trait.workspace = true
 bytes.workspace = true
 hex.workspace = true
 http.workspace = true
+libc.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

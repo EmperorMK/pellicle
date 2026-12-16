@@ -1,17 +1,20 @@
 use crate::crypto::{seal_bytes, unseal_bytes};
 use async_trait::async_trait;
 use pellicle_core::{
-    generate_id, generate_lease_token, generate_placeholder, now_unix_secs, AuditEvent,
-    AuditEventKind, AuthorizedSwap, CapabilityLease, DenialReason, DeniedPlaceholder,
-    IssueLeaseInput, LeaseDenialReason, RegisterSecretInput, ResolveDecision, ResolveRequest,
-    SecretMetadata, SecretRecord, TargetContext, UndoResult, VaultBackend, VaultError,
+    ensure_private_parent, generate_id, generate_lease_token, generate_placeholder,
+    now_unix_secs, AuditEvent, AuditEventKind, AuthorizedSwap, CapabilityLease, DenialReason,
+    DeniedPlaceholder, IssueLeaseInput, LeaseDenialReason, RegisterSecretInput, ResolveDecision,
+    ResolveRequest, SecretMetadata, SecretRecord, TargetContext, UndoResult, VaultBackend,
+    VaultError,
 };
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::sync::{RwLock, RwLockWriteGuard};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -31,7 +34,7 @@ enum UndoEntry {
     },
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct VaultState {
     secrets: BTreeMap<String, SecretRecord>,
     leases: BTreeMap<String, CapabilityLease>,
@@ -40,10 +43,122 @@ struct VaultState {
     undo_stack: Vec<UndoEntry>,
 }
 
+/// Encrypted local vault.
+///
+/// Single-writer discipline: every operation on a file-backed vault
+/// (mutations, resolve, and reads) takes an exclusive advisory file
+/// lock (`flock`) on `<vault>.lock`, then reloads the sealed state
+/// from disk if another process changed it, before touching the
+/// in-memory copy. That makes CLI revocation live for a running proxy
+/// and stops concurrent processes from clobbering each other with
+/// whole-state flushes of stale snapshots. Writes are atomic: an
+/// unpredictable temp file in the same directory, fsynced, renamed
+/// over the vault, then the directory is fsynced.
 pub struct LocalVault {
     state: Arc<RwLock<VaultState>>,
     persist_path: Option<PathBuf>,
     master_key: Option<Zeroizing<[u8; 32]>>,
+    /// Sealed bytes as last read from or written to disk, used to
+    /// detect changes by other processes.
+    last_sealed: StdMutex<Option<Vec<u8>>>,
+}
+
+/// RAII guard for the vault file lock. Dropping it closes the lock
+/// file, which releases the flock.
+struct FileLockGuard {
+    _file: File,
+}
+
+fn lock_path_for(vault_path: &Path) -> PathBuf {
+    let mut name = vault_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".lock");
+    vault_path.with_file_name(name)
+}
+
+fn open_lock_file(vault_path: &Path) -> Result<File, VaultError> {
+    ensure_private_parent(vault_path)
+        .map_err(|e| VaultError::Storage(format!("create vault dir failed: {e}")))?;
+    let lock_path = lock_path_for(vault_path);
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(&lock_path).map_err(|e| {
+        VaultError::Storage(format!("open vault lock {} failed: {e}", lock_path.display()))
+    })
+}
+
+#[cfg(unix)]
+fn try_flock(file: &File) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if ret == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
+#[cfg(not(unix))]
+fn try_flock(_file: &File) -> std::io::Result<bool> {
+    // No flock equivalent wired up off Unix; reload-on-change still
+    // applies, but concurrent writers are not serialized there.
+    Ok(true)
+}
+
+fn acquire_file_lock_blocking(vault_path: &Path) -> Result<FileLockGuard, VaultError> {
+    let file = open_lock_file(vault_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if ret != 0 {
+            return Err(VaultError::Storage(format!(
+                "flock vault lock failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+    }
+    Ok(FileLockGuard { _file: file })
+}
+
+async fn acquire_file_lock(vault_path: &Path) -> Result<FileLockGuard, VaultError> {
+    let file = open_lock_file(vault_path)?;
+    // Poll with LOCK_NB instead of blocking a runtime thread in flock.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match try_flock(&file) {
+            Ok(true) => return Ok(FileLockGuard { _file: file }),
+            Ok(false) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(VaultError::Storage(
+                        "timed out waiting for vault file lock (another pellicle process holds it)"
+                            .into(),
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            Err(e) => {
+                return Err(VaultError::Storage(format!("flock vault lock failed: {e}")));
+            }
+        }
+    }
+}
+
+fn decode_state(key: &[u8; 32], sealed: &[u8]) -> Result<VaultState, VaultError> {
+    let plaintext = unseal_bytes(key, sealed)?;
+    serde_json::from_slice::<VaultState>(&plaintext)
+        .map_err(|e| VaultError::Storage(format!("corrupt vault json: {e}")))
 }
 
 impl LocalVault {
@@ -52,6 +167,7 @@ impl LocalVault {
             state: Arc::new(RwLock::new(VaultState::default())),
             persist_path: None,
             master_key: None,
+            last_sealed: StdMutex::new(None),
         }
     }
 
@@ -60,56 +176,175 @@ impl LocalVault {
         master_key: Zeroizing<[u8; 32]>,
     ) -> Result<Self, VaultError> {
         let path = path.as_ref().to_path_buf();
-        let state = if path.exists() {
-            let sealed = fs::read(&path)
-                .map_err(|e| VaultError::Storage(format!("failed reading vault {}: {e}", path.display())))?;
-            let plaintext = unseal_bytes(&master_key, &sealed)?;
-            serde_json::from_slice::<VaultState>(&plaintext)
-                .map_err(|e| VaultError::Storage(format!("corrupt vault json: {e}")))?
-        } else {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| VaultError::Storage(format!("create vault dir failed: {e}")))?;
-                }
+        ensure_private_parent(&path)
+            .map_err(|e| VaultError::Storage(format!("create vault dir failed: {e}")))?;
+        // Serialize creation and first load against other processes.
+        let _lock = acquire_file_lock_blocking(&path)?;
+        let (state, sealed) = if path.exists() {
+            let sealed = fs::read(&path).map_err(|e| {
+                VaultError::Storage(format!("failed reading vault {}: {e}", path.display()))
+            })?;
+            let state = decode_state(&master_key, &sealed)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
             }
+            (state, sealed)
+        } else {
             let empty = VaultState::default();
-            persist_state(&path, &master_key, &empty)?;
-            empty
+            let sealed = persist_state(&path, &master_key, &empty)?;
+            (empty, sealed)
         };
 
         Ok(Self {
             state: Arc::new(RwLock::new(state)),
             persist_path: Some(path),
             master_key: Some(master_key),
+            last_sealed: StdMutex::new(Some(sealed)),
         })
     }
 
-    fn flush_locked(&self, state: &VaultState) -> Result<(), VaultError> {
+    /// Takes the file lock (file-backed vaults), then the in-memory
+    /// write lock, then reloads from disk if another process changed
+    /// the vault. Every operation goes through here so no process
+    /// ever acts on a stale snapshot.
+    async fn locked_state(
+        &self,
+    ) -> Result<(Option<FileLockGuard>, RwLockWriteGuard<'_, VaultState>), VaultError> {
+        let guard = match &self.persist_path {
+            Some(path) => Some(acquire_file_lock(path).await?),
+            None => None,
+        };
+        let mut state = self.state.write().await;
         if let (Some(path), Some(key)) = (&self.persist_path, &self.master_key) {
-            persist_state(path, key, state)?;
+            self.reload_if_changed(path, key, &mut state)?;
+        }
+        Ok((guard, state))
+    }
+
+    fn reload_if_changed(
+        &self,
+        path: &Path,
+        key: &[u8; 32],
+        state: &mut VaultState,
+    ) -> Result<(), VaultError> {
+        let sealed = fs::read(path).map_err(|e| {
+            VaultError::Storage(format!("failed reading vault {}: {e}", path.display()))
+        })?;
+        {
+            let last = self.last_sealed.lock().unwrap();
+            if last.as_deref() == Some(sealed.as_slice()) {
+                return Ok(());
+            }
+        }
+        *state = decode_state(key, &sealed)?;
+        *self.last_sealed.lock().unwrap() = Some(sealed);
+        Ok(())
+    }
+
+    /// Persists `state` atomically. Caller must hold the file lock via
+    /// `locked_state`. On failure the in-memory state is rolled back
+    /// to what is on disk so memory and disk never diverge silently.
+    fn flush_locked(&self, state: &mut VaultState) -> Result<(), VaultError> {
+        if let (Some(path), Some(key)) = (&self.persist_path, &self.master_key) {
+            match persist_state(path, key, state) {
+                Ok(sealed) => {
+                    *self.last_sealed.lock().unwrap() = Some(sealed);
+                }
+                Err(e) => {
+                    if let Ok(sealed) = fs::read(path) {
+                        if let Ok(disk_state) = decode_state(key, &sealed) {
+                            *state = disk_state;
+                            *self.last_sealed.lock().unwrap() = Some(sealed);
+                        }
+                    }
+                    return Err(e);
+                }
+            }
         }
         Ok(())
     }
 }
 
-fn persist_state(path: &Path, key: &[u8; 32], state: &VaultState) -> Result<(), VaultError> {
+/// Atomically writes the sealed state: unpredictable temp file in the
+/// same directory (create_new, 0600), fsync, rename over the vault,
+/// fsync the directory. Returns the sealed bytes written.
+fn persist_state(path: &Path, key: &[u8; 32], state: &VaultState) -> Result<Vec<u8>, VaultError> {
     let raw = Zeroizing::new(
         serde_json::to_vec(state)
             .map_err(|e| VaultError::Storage(format!("serialize vault failed: {e}")))?,
     );
     let sealed = seal_bytes(key, &raw)?;
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, &sealed)
-        .map_err(|e| VaultError::Storage(format!("write temp vault failed: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    ensure_private_parent(path)
+        .map_err(|e| VaultError::Storage(format!("create vault dir failed: {e}")))?;
+
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "vault".to_string());
+
+    let mut last_err: Option<std::io::Error> = None;
+    for _ in 0..16 {
+        let mut rand = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut rand);
+        let tmp = dir.join(format!(
+            ".{base}.tmp.{}.{}",
+            std::process::id(),
+            hex::encode(rand)
+        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = match opts.open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => {
+                return Err(VaultError::Storage(format!(
+                    "write temp vault failed: {e}"
+                )));
+            }
+        };
+        let write_result = file
+            .write_all(&sealed)
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(VaultError::Storage(format!(
+                "write temp vault failed: {e}"
+            )));
+        }
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(VaultError::Storage(format!("rename vault failed: {e}")));
+        }
+        // Fsync the directory so the rename itself is durable.
+        #[cfg(unix)]
+        {
+            if let Ok(dir_file) = File::open(dir) {
+                let _ = dir_file.sync_all();
+            }
+        }
+        return Ok(sealed);
     }
-    fs::rename(&tmp, path)
-        .map_err(|e| VaultError::Storage(format!("rename vault failed: {e}")))?;
-    Ok(())
+    Err(VaultError::Storage(format!(
+        "could not create temp vault file: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".into())
+    )))
 }
 
 #[async_trait]
@@ -119,12 +354,12 @@ impl VaultBackend for LocalVault {
         req: ResolveRequest,
     ) -> Result<ResolveDecision, VaultError> {
         let now = now_unix_secs();
-        let mut state = self.state.write().await;
+        let (_lock, mut state) = self.locked_state().await?;
 
-        let by_placeholder: HashMap<&str, &SecretRecord> = state
+        let by_placeholder: HashMap<String, SecretRecord> = state
             .secrets
             .values()
-            .map(|s| (s.placeholder.as_str(), s))
+            .map(|s| (s.placeholder.clone(), s.clone()))
             .collect();
 
         let lease_id_opt = req.lease_token.as_ref().and_then(|tok| {
@@ -160,7 +395,7 @@ impl VaultBackend for LocalVault {
         let mut new_events = Vec::new();
 
         for ph in &req.placeholders {
-            let Some(secret) = by_placeholder.get(ph.as_str()).copied() else {
+            let Some(secret) = by_placeholder.get(ph.as_str()) else {
                 unknown_placeholders.push(ph.clone());
                 continue;
             };
@@ -317,7 +552,7 @@ impl VaultBackend for LocalVault {
                 let excess = state.audit.len() - 2000;
                 state.audit.drain(0..excess);
             }
-            self.flush_locked(&state)?;
+            self.flush_locked(&mut state)?;
         }
 
         Ok(ResolveDecision {
@@ -328,12 +563,12 @@ impl VaultBackend for LocalVault {
     }
 
     async fn list_secrets(&self) -> Result<Vec<SecretMetadata>, VaultError> {
-        let state = self.state.read().await;
+        let (_lock, state) = self.locked_state().await?;
         Ok(state.secrets.values().map(SecretMetadata::from).collect())
     }
 
     async fn list_leases(&self) -> Result<Vec<CapabilityLease>, VaultError> {
-        let state = self.state.read().await;
+        let (_lock, state) = self.locked_state().await?;
         Ok(state.leases.values().cloned().collect())
     }
 
@@ -354,7 +589,7 @@ impl VaultBackend for LocalVault {
             revoked_at: None,
             revoked_reason: None,
         };
-        let mut state = self.state.write().await;
+        let (_lock, mut state) = self.locked_state().await?;
         state.leases.insert(lease.lease_id.clone(), lease.clone());
         state.audit.push(AuditEvent {
             timestamp: now,
@@ -365,7 +600,7 @@ impl VaultBackend for LocalVault {
             destination: "vault".into(),
             detail: format!("issued lease {} for agent {}", lease.lease_id, lease.agent_id),
         });
-        self.flush_locked(&state)?;
+        self.flush_locked(&mut state)?;
         Ok(lease)
     }
 
@@ -375,7 +610,7 @@ impl VaultBackend for LocalVault {
         reason: Option<String>,
     ) -> Result<CapabilityLease, VaultError> {
         let now = now_unix_secs();
-        let mut state = self.state.write().await;
+        let (_lock, mut state) = self.locked_state().await?;
         let lease = state
             .leases
             .get_mut(lease_id)
@@ -407,7 +642,7 @@ impl VaultBackend for LocalVault {
                 reason.unwrap_or_else(|| "operator revoked".into())
             ),
         });
-        self.flush_locked(&state)?;
+        self.flush_locked(&mut state)?;
         Ok(updated)
     }
 
@@ -428,7 +663,7 @@ impl VaultBackend for LocalVault {
             created_at: now_unix_secs(),
         };
         let meta = SecretMetadata::from(&record);
-        let mut state = self.state.write().await;
+        let (_lock, mut state) = self.locked_state().await?;
         let previous = state.secrets.insert(record.id.clone(), record);
         state.undo_stack.push(UndoEntry::AddedSecret {
             secret_id: meta.id.clone(),
@@ -437,12 +672,12 @@ impl VaultBackend for LocalVault {
         if state.undo_stack.len() > 20 {
             state.undo_stack.remove(0);
         }
-        self.flush_locked(&state)?;
+        self.flush_locked(&mut state)?;
         Ok(meta)
     }
 
     async fn remove_secret(&self, secret_id: &str) -> Result<(), VaultError> {
-        let mut state = self.state.write().await;
+        let (_lock, mut state) = self.locked_state().await?;
         let removed = state
             .secrets
             .remove(secret_id)
@@ -453,12 +688,12 @@ impl VaultBackend for LocalVault {
         if state.undo_stack.len() > 20 {
             state.undo_stack.remove(0);
         }
-        self.flush_locked(&state)?;
+        self.flush_locked(&mut state)?;
         Ok(())
     }
 
     async fn render_placeholder_env(&self) -> Result<BTreeMap<String, String>, VaultError> {
-        let state = self.state.read().await;
+        let (_lock, state) = self.locked_state().await?;
         let mut env = BTreeMap::new();
         for sec in state.secrets.values() {
             env.insert(sec.env_var.clone(), sec.placeholder.clone());
@@ -467,25 +702,25 @@ impl VaultBackend for LocalVault {
     }
 
     async fn list_audit(&self, limit: usize) -> Result<Vec<AuditEvent>, VaultError> {
-        let state = self.state.read().await;
+        let (_lock, state) = self.locked_state().await?;
         let start = state.audit.len().saturating_sub(limit);
         Ok(state.audit[start..].to_vec())
     }
 
     async fn record_audit(&self, event: AuditEvent) -> Result<(), VaultError> {
-        let mut state = self.state.write().await;
+        let (_lock, mut state) = self.locked_state().await?;
         state.audit.push(event);
         if state.audit.len() > 2000 {
             let excess = state.audit.len() - 2000;
             state.audit.drain(0..excess);
         }
-        self.flush_locked(&state)?;
+        self.flush_locked(&mut state)?;
         Ok(())
     }
 
     async fn undo_last_action(&self) -> Result<UndoResult, VaultError> {
         let now = now_unix_secs();
-        let mut state = self.state.write().await;
+        let (_lock, mut state) = self.locked_state().await?;
         let entry = state.undo_stack.pop().ok_or(VaultError::NothingToUndo)?;
         let result = match entry {
             UndoEntry::RestorableSecret { secret } => {
@@ -546,7 +781,7 @@ impl VaultBackend for LocalVault {
             destination: "vault".into(),
             detail: result.detail.clone(),
         });
-        self.flush_locked(&state)?;
+        self.flush_locked(&mut state)?;
         Ok(result)
     }
 }
@@ -636,5 +871,175 @@ mod tests {
         let u2 = v.undo_last_action().await.unwrap();
         assert_eq!(u2.action, "restored_secret");
         assert_eq!(v.list_secrets().await.unwrap().len(), 1);
+    }
+
+    /// Helper entry point re-executed in a child process by the
+    /// multi-process test below. No-op in a normal test run.
+    #[tokio::test]
+    async fn multiprocess_helper_entry() {
+        let Ok(action) = std::env::var("PELLICLE_MP_ACTION") else {
+            return;
+        };
+        let vault_path = std::env::var("PELLICLE_MP_VAULT").unwrap();
+        let key_hex = std::env::var("PELLICLE_MP_KEY").unwrap();
+        let key = decode_master_key_hex(&key_hex).unwrap();
+        let vault = LocalVault::open_or_create(&vault_path, key).unwrap();
+        match action.as_str() {
+            "revoke" => {
+                let lease_id = std::env::var("PELLICLE_MP_LEASE").unwrap();
+                vault
+                    .revoke_lease(&lease_id, Some("revoked from another process".into()))
+                    .await
+                    .unwrap();
+            }
+            "add" => {
+                let id = std::env::var("PELLICLE_MP_SECRET_ID").unwrap();
+                vault
+                    .register_secret(RegisterSecretInput {
+                        env_var: format!("{}_KEY", id.to_ascii_uppercase()),
+                        id,
+                        real_secret: "mp-real-secret".into(),
+                        placeholder: None,
+                        pinned_hosts: vec![HostPin::exact("api.example.com").with_port(443)],
+                        pinned_mcp_servers: vec![],
+                    })
+                    .await
+                    .unwrap();
+            }
+            other => panic!("unknown mp action {other}"),
+        }
+    }
+
+    fn spawn_mp_helper(
+        action: &str,
+        vault_path: &Path,
+        key_hex: &str,
+        extra: &[(&str, &str)],
+    ) -> std::process::Child {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["multiprocess_helper_entry", "--nocapture"])
+            .env("PELLICLE_MP_ACTION", action)
+            .env("PELLICLE_MP_VAULT", vault_path)
+            .env("PELLICLE_MP_KEY", key_hex);
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        cmd.spawn().unwrap()
+    }
+
+    #[tokio::test]
+    async fn multiprocess_revoke_is_live_and_concurrent_adds_both_survive() {
+        let dir = std::env::temp_dir().join(format!("pellicle_mp_{}", generate_id("v")));
+        let state_dir = dir.join("state");
+        let vault_path = state_dir.join("vault.enc");
+        let key = generate_master_key();
+        let key_hex = hex::encode(&*key);
+
+        let vault = LocalVault::open_or_create(&vault_path, key.clone()).unwrap();
+        let meta = vault
+            .register_secret(RegisterSecretInput {
+                id: "openai".into(),
+                env_var: "OPENAI_API_KEY".into(),
+                real_secret: "sk-real".into(),
+                placeholder: None,
+                pinned_hosts: vec![HostPin::exact("api.openai.com").with_port(443)],
+                pinned_mcp_servers: vec![],
+            })
+            .await
+            .unwrap();
+        let lease = vault
+            .issue_lease(IssueLeaseInput {
+                agent_id: "agent-1".into(),
+                secret_ids: vec!["openai".into()],
+                allowed_hosts: vec![],
+                allowed_mcp_tools: None,
+                ttl_secs: 600,
+                max_uses: None,
+            })
+            .await
+            .unwrap();
+
+        // Revoke from a separate process, like `pellicle lease revoke`
+        // while a proxy holding this vault instance keeps running.
+        let status = spawn_mp_helper(
+            "revoke",
+            &vault_path,
+            &key_hex,
+            &[("PELLICLE_MP_LEASE", &lease.lease_id)],
+        )
+        .wait()
+        .unwrap();
+        assert!(status.success());
+
+        // The long-lived instance must see the revocation on resolve.
+        let decision = vault
+            .resolve_and_authorize(ResolveRequest {
+                placeholders: vec![meta.placeholder.clone()],
+                target: TargetContext::Http {
+                    host: "api.openai.com".into(),
+                    port: 443,
+                    method: "POST".into(),
+                    path: "/v1/chat".into(),
+                },
+                lease_token: Some(lease.lease_token.clone()),
+            })
+            .await
+            .unwrap();
+        assert!(decision.swaps.is_empty(), "revoked lease still swapped");
+        assert_eq!(
+            decision.denied[0].reason,
+            DenialReason::Lease(LeaseDenialReason::Revoked)
+        );
+
+        // Concurrent adds from two processes must both survive; neither
+        // may clobber the other with a stale whole-state flush.
+        let mut a = spawn_mp_helper(
+            "add",
+            &vault_path,
+            &key_hex,
+            &[("PELLICLE_MP_SECRET_ID", "alpha")],
+        );
+        let mut b = spawn_mp_helper(
+            "add",
+            &vault_path,
+            &key_hex,
+            &[("PELLICLE_MP_SECRET_ID", "beta")],
+        );
+        assert!(a.wait().unwrap().success());
+        assert!(b.wait().unwrap().success());
+
+        let ids: Vec<String> = vault
+            .list_secrets()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert!(ids.contains(&"openai".to_string()), "ids: {ids:?}");
+        assert!(ids.contains(&"alpha".to_string()), "ids: {ids:?}");
+        assert!(ids.contains(&"beta".to_string()), "ids: {ids:?}");
+
+        // No temp files left behind, state dir and vault are private.
+        let leftovers: Vec<String> = fs::read_dir(&state_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(&vault_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
