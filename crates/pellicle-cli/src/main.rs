@@ -6,7 +6,7 @@ mod ui;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
 use config::{
-    expand_user_alias, load_config, resolve_config_path, save_config, PellicleConfig, ProfileConfig,
+    expand_user_alias, load_config, resolve_config, save_config, PellicleConfig, ProfileConfig,
 };
 use pellicle_core::{
     ensure_private_dir, now_unix_secs, same_directory, write_private_file,
@@ -240,12 +240,12 @@ enum Commands {
         lease_token_file: Option<PathBuf>,
 
         /// Behavior when a placeholder is sent to an unpinned host
-        #[arg(long, value_enum, default_value_t = ExfilModeArg::PassthroughDummy)]
-        exfil_mode: ExfilModeArg,
+        #[arg(long, value_enum)]
+        exfil_mode: Option<ExfilModeArg>,
 
         /// Behavior when a pinned-host request has a missing/revoked/expired lease
-        #[arg(long, value_enum, default_value_t = LeaseFailureArg::FailClosed)]
-        lease_failure_mode: LeaseFailureArg,
+        #[arg(long, value_enum)]
+        lease_failure_mode: Option<LeaseFailureArg>,
 
         /// Client credential proxy clients must present as
         /// Proxy-Authorization (Bearer or Basic password). Required
@@ -279,10 +279,10 @@ enum Commands {
         /// File (mode 0600) holding the lease token
         #[arg(long, env = "PELLICLE_LEASE_TOKEN_FILE")]
         lease_token_file: Option<PathBuf>,
-        #[arg(long, value_enum, default_value_t = ExfilModeArg::PassthroughDummy)]
-        exfil_mode: ExfilModeArg,
-        #[arg(long, value_enum, default_value_t = LeaseFailureArg::FailClosed)]
-        lease_failure_mode: LeaseFailureArg,
+        #[arg(long, value_enum)]
+        exfil_mode: Option<ExfilModeArg>,
+        #[arg(long, value_enum)]
+        lease_failure_mode: Option<LeaseFailureArg>,
         /// Optional HTTP proxy URL to inject into child MCP server env
         #[arg(long)]
         http_proxy: Option<String>,
@@ -312,10 +312,10 @@ enum Commands {
         /// File (mode 0600) holding the lease token
         #[arg(long, env = "PELLICLE_LEASE_TOKEN_FILE")]
         lease_token_file: Option<PathBuf>,
-        #[arg(long, value_enum, default_value_t = ExfilModeArg::PassthroughDummy)]
-        exfil_mode: ExfilModeArg,
-        #[arg(long, value_enum, default_value_t = LeaseFailureArg::FailClosed)]
-        lease_failure_mode: LeaseFailureArg,
+        #[arg(long, value_enum)]
+        exfil_mode: Option<ExfilModeArg>,
+        #[arg(long, value_enum)]
+        lease_failure_mode: Option<LeaseFailureArg>,
         /// Client credential clients must present as Authorization:
         /// Bearer. Required when --listen is not loopback.
         #[arg(long, env = "PELLICLE_PROXY_AUTH_TOKEN")]
@@ -344,8 +344,11 @@ enum Commands {
         #[arg(long)]
         no_ca_env: bool,
         /// Behavior when a placeholder is sent to an unpinned host
-        #[arg(long, value_enum, default_value_t = ExfilModeArg::PassthroughDummy)]
-        exfil_mode: ExfilModeArg,
+        #[arg(long, value_enum)]
+        exfil_mode: Option<ExfilModeArg>,
+        /// Behavior when a pinned-host request has a missing/revoked/expired lease
+        #[arg(long, value_enum)]
+        lease_failure_mode: Option<LeaseFailureArg>,
         /// Extra env var name to pass to the child (repeatable). The
         /// child env is allowlisted by default and credential shaped
         /// names are refused, so real secrets in your shell env do
@@ -373,8 +376,10 @@ enum Commands {
         /// Host to patch: claude-desktop, claude-code, cursor, vscode, windsurf, codex
         #[arg(long)]
         host: Option<String>,
-        /// Explicit config file path (overrides --host)
-        #[arg(long)]
+        /// Explicit MCP host config file path (overrides --host).
+        /// --config is kept as an alias; the global --config names
+        /// Pellicle's own config and belongs before the subcommand.
+        #[arg(long = "host-config", alias = "config")]
         config: Option<PathBuf>,
         /// Only patch these server names (repeatable; default all stdio servers)
         #[arg(long = "server")]
@@ -401,8 +406,10 @@ enum Commands {
         /// Host to patch: claude-desktop, claude-code, cursor, vscode, windsurf, codex
         #[arg(long)]
         host: Option<String>,
-        /// Explicit config file path (overrides --host)
-        #[arg(long)]
+        /// Explicit MCP host config file path (overrides --host).
+        /// --config is kept as an alias; the global --config names
+        /// Pellicle's own config and belongs before the subcommand.
+        #[arg(long = "host-config", alias = "config")]
         config: Option<PathBuf>,
         /// Only patch these server names (repeatable; default all)
         #[arg(long = "server")]
@@ -444,6 +451,12 @@ enum Commands {
         /// IPs (local development only).
         #[arg(long)]
         allow_private_ips: bool,
+        /// Behavior when a placeholder is sent to an unpinned host
+        #[arg(long, value_enum)]
+        exfil_mode: Option<ExfilModeArg>,
+        /// Behavior when a pinned-host request has a missing/revoked/expired lease
+        #[arg(long, value_enum)]
+        lease_failure_mode: Option<LeaseFailureArg>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -644,6 +657,9 @@ struct EffectivePaths {
     remote_vault: Option<String>,
     vault_ca: Option<PathBuf>,
     default_listen: String,
+    /// Profile-configured modes; CLI flags override these.
+    exfil_mode: ExfilMode,
+    lease_failure_mode: LeaseFailureMode,
 }
 
 fn resolve_paths(cli: &Cli, cfg: &PellicleConfig) -> (String, EffectivePaths) {
@@ -660,26 +676,37 @@ fn resolve_paths(cli: &Cli, cfg: &PellicleConfig) -> (String, EffectivePaths) {
     let vault = cli
         .vault
         .clone()
-        .or_else(|| prof.vault.map(PathBuf::from))
+        .or_else(|| prof.vault.clone().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(".pellicle/vault.enc"));
     let key_file = cli
         .key_file
         .clone()
-        .or_else(|| prof.key_file.map(PathBuf::from))
+        .or_else(|| prof.key_file.clone().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(".pellicle/master.key"));
     let ca_cert = prof
         .ca_cert
+        .clone()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(".pellicle/ca.crt"));
     let ca_key = prof
         .ca_key
+        .clone()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(".pellicle/ca.key"));
-    let remote_vault = cli.remote_vault.clone().or(prof.remote_vault);
-    let vault_ca = cli.vault_ca.clone().or_else(|| prof.vault_ca.map(PathBuf::from));
+    let remote_vault = cli.remote_vault.clone().or_else(|| prof.remote_vault.clone());
+    let vault_ca = cli.vault_ca.clone().or_else(|| prof.vault_ca.clone().map(PathBuf::from));
     let default_listen = prof
         .listen
+        .clone()
         .unwrap_or_else(|| "127.0.0.1:8800".to_string());
+    // Validated at config load; unwrap_or_default is only a belt to
+    // the braces for configs constructed in code.
+    let exfil_mode = prof.exfil_mode().ok().flatten().unwrap_or_default();
+    let lease_failure_mode = prof
+        .lease_failure_mode()
+        .ok()
+        .flatten()
+        .unwrap_or_default();
 
     (
         profile_name,
@@ -691,6 +718,8 @@ fn resolve_paths(cli: &Cli, cfg: &PellicleConfig) -> (String, EffectivePaths) {
             remote_vault,
             vault_ca,
             default_listen,
+            exfil_mode,
+            lease_failure_mode,
         },
     )
 }
@@ -796,6 +825,20 @@ fn open_backend(
 
     let key = load_or_create_master_key(&cli.master_key, &paths.key_file, false, Some(&paths.vault))?;
     ui.verbose(&format!("Opening encrypted vault {}", paths.vault.display()));
+    if ui.dry_run {
+        // Dry-run writes nothing: no vault creation, no lock file,
+        // no directory creation, no chmod. Read-only snapshot only.
+        if !paths.vault.exists() {
+            return Err(CliError::not_initialized(
+                "No Pellicle vault is initialized for this profile.",
+            )
+            .with_location(paths.vault.display().to_string())
+            .with_hint("Run 'pellicle init' first; --dry-run does not create it."));
+        }
+        let vault = LocalVault::open_readonly(&paths.vault, key)
+            .map_err(CliError::from_vault_error)?;
+        return Ok(Arc::new(vault));
+    }
     let vault =
         LocalVault::open_or_create(&paths.vault, key).map_err(CliError::from_vault_error)?;
     Ok(Arc::new(vault))
@@ -928,14 +971,43 @@ fn suggest_similar_command(raw_args: &[String]) -> Option<&'static str> {
     }
 }
 
+/// Finds an explicit --config for the Pellicle config file before
+/// clap parsing, so aliases can expand. Only a --config in global
+/// position or after a known subcommand counts: `mcp-install
+/// --config host.json` names an MCP host config, not Pellicle's, and
+/// must never be loaded as Pellicle config. An unknown first token
+/// may be a user alias, so --config after it is not peeked either.
 fn peek_config_arg(args: &[String]) -> Option<PathBuf> {
+    const KNOWN_SUBCOMMANDS: &[&str] = &[
+        "quickstart", "setup", "tutorial", "doctor", "init", "secret", "s", "env", "lease",
+        "l", "undo", "audit", "logs", "proxy", "p", "mcp-wrap", "mcp-http", "run", "shell",
+        "trust", "sandbox", "egress", "vaultd", "profile", "prof", "alias", "config",
+        "completions", "comp",
+    ];
     let mut i = 1;
+    let mut seen_subcommand = false;
     while i < args.len() {
-        if args[i] == "--config" {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--config" {
             return args.get(i + 1).map(PathBuf::from);
         }
-        if let Some(val) = args[i].strip_prefix("--config=") {
+        if let Some(val) = arg.strip_prefix("--config=") {
             return Some(PathBuf::from(val));
+        }
+        if !arg.starts_with('-') {
+            if seen_subcommand {
+                break;
+            }
+            if KNOWN_SUBCOMMANDS.contains(&arg.as_str()) {
+                seen_subcommand = true;
+            } else {
+                // mcp-install / mcp-uninstall (their --config is a
+                // host config) or a user alias: stop peeking.
+                break;
+            }
         }
         i += 1;
     }
@@ -946,8 +1018,33 @@ fn peek_config_arg(args: &[String]) -> Option<PathBuf> {
 async fn main() {
     let raw_args: Vec<String> = std::env::args().collect();
     let peeked_cfg = peek_config_arg(&raw_args);
-    let default_cfg_path = resolve_config_path(peeked_cfg.as_deref());
-    let preloaded_cfg = load_config(&default_cfg_path);
+    let resolved_cfg = resolve_config(peeked_cfg.as_deref());
+    if let Some(ignored) = &resolved_cfg.ignored_local {
+        eprintln!(
+            "WARNING: ignoring repo-local config {}: it is not auto-trusted. Pass --config {} to use it explicitly, or set PELLICLE_TRUST_LOCAL_CONFIG=1.",
+            ignored.display(),
+            ignored.display()
+        );
+    }
+    let preloaded_cfg = if resolved_cfg.ignored_local.as_ref() == Some(&resolved_cfg.path) {
+        // No user config dir and the only config is the untrusted
+        // repo-local one: load defaults, never the repo file.
+        PellicleConfig::default()
+    } else {
+        match load_config(&resolved_cfg.path) {
+            Ok((cfg, warnings)) => {
+                for warning in warnings {
+                    eprintln!("WARNING: config {}: {warning}", resolved_cfg.path.display());
+                }
+                cfg
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                eprintln!("Fix the config file, or pass --config <path> to use a different one. Nothing was run.");
+                std::process::exit(2);
+            }
+        }
+    };
     let expanded_args = expand_user_alias(raw_args.clone(), &preloaded_cfg);
 
     let matches = match Cli::command().try_get_matches_from(&expanded_args) {
@@ -976,8 +1073,33 @@ async fn main() {
         }
     };
 
-    let cfg_path = resolve_config_path(cli.config.as_deref());
-    let mut cfg = load_config(&cfg_path);
+    let mut cfg_path = resolved_cfg.path.clone();
+    let mut cfg = preloaded_cfg;
+    // If clap found an explicit global --config that the pre-parse
+    // peek could not see (for example after a flag value), honor it:
+    // an explicitly named config is trusted. mcp-install's
+    // --host-config is not Pellicle config and never lands here.
+    if let Some(explicit) = &cli.config {
+        let is_mcp_install = matches!(
+            cli.command,
+            Some(Commands::McpInstall { .. }) | Some(Commands::McpUninstall { .. })
+        );
+        if !is_mcp_install && *explicit != cfg_path {
+            match load_config(explicit) {
+                Ok((loaded, warnings)) => {
+                    for warning in warnings {
+                        eprintln!("WARNING: config {}: {warning}", explicit.display());
+                    }
+                    cfg = loaded;
+                    cfg_path = explicit.clone();
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+    }
     let (active_profile, paths) = resolve_paths(&cli, &cfg);
 
     let color_mode = cli
@@ -1130,7 +1252,7 @@ async fn run_cli(
             return run_quickstart(cfg, cfg_path, ui).await;
         }
         Commands::Doctor { ca_cert, ca_key } => {
-            return run_doctor(&cli, &paths, ca_cert, ca_key, active_profile, ui).await;
+            return run_doctor(&cli, &paths, cfg_path, ca_cert, ca_key, active_profile, ui).await;
         }
         Commands::Init { ca_dir, force } => {
             return run_init(&cli, &paths, &ca_dir, force, ui);
@@ -1192,6 +1314,13 @@ async fn run_cli(
             tls_cert,
             tls_key,
         } => {
+            if ui.dry_run {
+                ui.info(&format!(
+                    "{} Would start pellicle-vaultd on {listen}. No files changed, nothing bound.",
+                    ui.cyan("[dry-run]")
+                ));
+                return Ok(());
+            }
             let key = load_or_create_master_key(&cli.master_key, &paths.key_file, false, Some(&paths.vault))?;
             let vault: Arc<dyn VaultBackend> = Arc::new(
                 LocalVault::open_or_create(&paths.vault, key).map_err(CliError::from_vault_error)?,
@@ -1765,6 +1894,14 @@ async fn run_cli(
             allowed_destinations,
             allow_private_ips,
         } => {
+            if ui.dry_run {
+                ui.info(&format!(
+                    "{} Would start the MITM proxy on {}. No files changed, nothing bound.",
+                    ui.cyan("[dry-run]"),
+                    listen.as_deref().unwrap_or(&paths.default_listen)
+                ));
+                return Ok(());
+            }
             let lease_token = resolve_lease_token(lease_token, lease_token_file)?;
             let listen_addr = listen.unwrap_or(paths.default_listen.clone());
             let ca_cert_path = ca_cert.unwrap_or(paths.ca_cert.clone());
@@ -1796,8 +1933,10 @@ async fn run_cli(
                     ca,
                     ProxyConfig {
                         default_lease_token: lease_token,
-                        exfil_mode: exfil_mode.into(),
-                        lease_failure_mode: lease_failure_mode.into(),
+                        exfil_mode: exfil_mode.map(ExfilMode::from).unwrap_or(paths.exfil_mode),
+                        lease_failure_mode: lease_failure_mode
+                            .map(LeaseFailureMode::from)
+                            .unwrap_or(paths.lease_failure_mode),
                         upstream_ca_pem: None,
                         client_auth_token: proxy_auth_token,
                         allowed_client_ips: allowed_client_ips
@@ -1833,6 +1972,14 @@ async fn run_cli(
             pass_env,
             command,
         } => {
+            if ui.dry_run {
+                ui.info(&format!(
+                    "{} Would wrap MCP server '{server_id}' running: {}. Nothing spawned.",
+                    ui.cyan("[dry-run]"),
+                    command.join(" ")
+                ));
+                return Ok(());
+            }
             let lease_token = resolve_lease_token(lease_token, lease_token_file)?;
             let cmd = command[0].clone();
             let args = command[1..].to_vec();
@@ -1845,8 +1992,10 @@ async fn run_cli(
                     McpInterceptorConfig {
                         server_id,
                         lease_token,
-                        exfil_mode: exfil_mode.into(),
-                        lease_failure_mode: lease_failure_mode.into(),
+                        exfil_mode: exfil_mode.map(ExfilMode::from).unwrap_or(paths.exfil_mode),
+                        lease_failure_mode: lease_failure_mode
+                            .map(LeaseFailureMode::from)
+                            .unwrap_or(paths.lease_failure_mode),
                         pass_env,
                         ..Default::default()
                     },
@@ -1873,6 +2022,13 @@ async fn run_cli(
             lease_failure_mode,
             proxy_auth_token,
         } => {
+            if ui.dry_run {
+                ui.info(&format!(
+                    "{} Would start the MCP HTTP interceptor on {listen} -> {upstream}. Nothing bound.",
+                    ui.cyan("[dry-run]")
+                ));
+                return Ok(());
+            }
             let lease_token = resolve_lease_token(lease_token, lease_token_file)?;
             let listener = TcpListener::bind(&listen).await.map_err(|e| {
                 CliError::network(format!("Could not bind MCP HTTP proxy on '{listen}': {e}"))
@@ -1890,8 +2046,10 @@ async fn run_cli(
                     McpInterceptorConfig {
                         server_id,
                         lease_token,
-                        exfil_mode: exfil_mode.into(),
-                        lease_failure_mode: lease_failure_mode.into(),
+                        exfil_mode: exfil_mode.map(ExfilMode::from).unwrap_or(paths.exfil_mode),
+                        lease_failure_mode: lease_failure_mode
+                            .map(LeaseFailureMode::from)
+                            .unwrap_or(paths.lease_failure_mode),
                         client_auth_token: proxy_auth_token,
                         ..Default::default()
                     },
@@ -1913,6 +2071,7 @@ async fn run_cli(
             agent,
             no_ca_env,
             exfil_mode,
+            lease_failure_mode,
             pass_env,
             allow_private_ips,
             command,
@@ -1928,7 +2087,10 @@ async fn run_cli(
                     max_uses,
                     agent,
                     no_ca_env,
-                    exfil_mode: exfil_mode.into(),
+                    exfil_mode: exfil_mode.map(ExfilMode::from).unwrap_or(paths.exfil_mode),
+                    lease_failure_mode: lease_failure_mode
+                        .map(LeaseFailureMode::from)
+                        .unwrap_or(paths.lease_failure_mode),
                     pass_env,
                     allow_private_ips,
                     command,
@@ -1946,6 +2108,8 @@ async fn run_cli(
             keep,
             pass_env,
             allow_private_ips,
+            exfil_mode,
+            lease_failure_mode,
             command,
         } => {
             runtime::run_sandbox(
@@ -1962,6 +2126,10 @@ async fn run_cli(
                     keep,
                     pass_env,
                     allow_private_ips,
+                    exfil_mode: exfil_mode.map(ExfilMode::from).unwrap_or(paths.exfil_mode),
+                    lease_failure_mode: lease_failure_mode
+                        .map(LeaseFailureMode::from)
+                        .unwrap_or(paths.lease_failure_mode),
                     command,
                 },
             )
@@ -2038,7 +2206,12 @@ fn run_init(
         ));
         return Ok(());
     }
-    if force && (ca_cert.exists() || ca_key.exists()) {
+    // Regenerating the CA overwrites an existing cert or key, so it
+    // always needs confirmation (or --yes): with --force, and also
+    // when only one half of the pair exists and init would replace
+    // the other half to make a matching pair.
+    let ca_pair_complete = ca_cert.exists() && ca_key.exists();
+    if (ca_cert.exists() || ca_key.exists()) && (force || !ca_pair_complete) {
         let ok = ui.confirm_destructive(
             "regenerate the local MITM Root CA",
             &[
@@ -2058,10 +2231,10 @@ fn run_init(
     ensure_private_dir(ca_dir)
         .map_err(|e| CliError::runtime(format!("Failed creating CA directory: {e}")))?;
 
-    if force || !ca_cert.exists() || !ca_key.exists() {
+    if force || !ca_pair_complete {
         let ca = CertificateAuthority::generate()
             .map_err(|e| CliError::runtime(format!("Failed generating Root CA: {e}")))?;
-        fs::write(&ca_cert, ca.cert_pem())
+        pellicle_core::write_file_atomic(&ca_cert, ca.cert_pem().as_bytes(), 0o644)
             .map_err(|e| CliError::runtime(format!("Failed writing CA cert: {e}")))?;
         write_private_file(&ca_key, ca.key_pem().as_bytes())
             .map_err(|e| CliError::runtime(format!("Failed writing CA key: {e}")))?;
@@ -2169,10 +2342,24 @@ async fn run_quickstart(
             .map_err(|e| CliError::runtime(format!("Create .pellicle dir failed: {e}")))?;
         let ca_crt = ca_dir.join("ca.crt");
         let ca_key = ca_dir.join("ca.key");
+        if ca_crt.exists() != ca_key.exists() {
+            let ok = ui.confirm_destructive(
+                "regenerate the local MITM Root CA",
+                &[format!(
+                    "Only one of {} / {} exists; regenerating overwrites it to make a matching pair",
+                    ca_crt.display(),
+                    ca_key.display()
+                )],
+            )?;
+            if !ok {
+                ui.info("Cancelled. Existing Root CA file kept; vault profile was saved.");
+                return Ok(());
+            }
+        }
         if !ca_crt.exists() || !ca_key.exists() {
             let ca = CertificateAuthority::generate()
                 .map_err(|e| CliError::runtime(format!("Generate CA failed: {e}")))?;
-            fs::write(&ca_crt, ca.cert_pem())
+            pellicle_core::write_file_atomic(&ca_crt, ca.cert_pem().as_bytes(), 0o644)
                 .map_err(|e| CliError::runtime(format!("Write ca.crt failed: {e}")))?;
             write_private_file(&ca_key, ca.key_pem().as_bytes())
                 .map_err(|e| CliError::runtime(format!("Write ca.key failed: {e}")))?;
@@ -2342,6 +2529,7 @@ async fn run_tutorial(ui: &Ui) -> Result<(), CliError> {
 async fn run_doctor(
     cli: &Cli,
     paths: &EffectivePaths,
+    cfg_path: &Path,
     ca_cert_opt: Option<PathBuf>,
     ca_key_opt: Option<PathBuf>,
     profile: &str,
@@ -2351,10 +2539,85 @@ async fn run_doctor(
     let mut checks: Vec<serde_json::Value> = Vec::new();
     let mut ok_all = true;
 
+    let ca_cert = ca_cert_opt.unwrap_or_else(|| paths.ca_cert.clone());
+    let ca_key = ca_key_opt.unwrap_or_else(|| paths.ca_key.clone());
+    // Permission checks run before opening the vault: opening
+    // tightens modes, and doctor must report the modes it found,
+    // not the modes it fixed.
+    // Permission checks: state directory 0700, key files 0600.
+    // Doctor actually stats the files; a permissive mode is a fail,
+    // not a shrug, because other local users could read key material.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perm_check = |name: &str, path: &Path, forbidden: u32, want: &str, checks: &mut Vec<serde_json::Value>, ok_all: &mut bool| {
+            match fs::metadata(path) {
+                Ok(meta) => {
+                    let mode = meta.permissions().mode() & 0o777;
+                    if mode & forbidden != 0 {
+                        *ok_all = false;
+                        checks.push(json!({
+                            "check": name,
+                            "status": "fail",
+                            "detail": format!("{} has mode {mode:o}, want {want}: chmod {want} {}", path.display(), path.display())
+                        }));
+                    } else {
+                        checks.push(json!({
+                            "check": name,
+                            "status": "ok",
+                            "detail": format!("{} mode {mode:o}", path.display())
+                        }));
+                    }
+                }
+                Err(_) => {
+                    checks.push(json!({
+                        "check": name,
+                        "status": "warn",
+                        "detail": format!("{} not present", path.display())
+                    }));
+                }
+            }
+        };
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for file in [&paths.vault, &paths.key_file, &ca_key] {
+            if let Some(parent) = file.parent() {
+                if !parent.as_os_str().is_empty() && !dirs.contains(&parent.to_path_buf()) {
+                    dirs.push(parent.to_path_buf());
+                }
+            }
+        }
+        for dir in &dirs {
+            perm_check("state_dir_permissions", dir, 0o077, "700", &mut checks, &mut ok_all);
+        }
+        if paths.remote_vault.is_none() {
+            perm_check("vault_permissions", &paths.vault, 0o077, "600", &mut checks, &mut ok_all);
+            if cli.master_key.is_none() {
+                perm_check("master_key_permissions", &paths.key_file, 0o077, "600", &mut checks, &mut ok_all);
+            }
+        }
+        perm_check("ca_key_permissions", &ca_key, 0o077, "600", &mut checks, &mut ok_all);
+        perm_check("ca_cert_permissions", &ca_cert, 0o022, "644", &mut checks, &mut ok_all);
+        if cfg_path.exists() {
+            perm_check("config_permissions", cfg_path, 0o077, "600", &mut checks, &mut ok_all);
+        }
+        if paths.remote_vault.is_none()
+            && cli.master_key.is_none()
+            && same_directory(&paths.key_file, &paths.vault)
+        {
+            checks.push(json!({
+                "check": "master_key_placement",
+                "status": "warn",
+                "detail": "master key sits beside the vault it decrypts; local mode protects against accidental leakage, not a hostile same-user process"
+            }));
+        }
+    }
+
     if paths.remote_vault.is_some() {
         match open_backend(cli, paths, ui) {
-            Ok(v) => match v.list_audit(1).await {
-                Ok(_) => checks.push(json!({"check": "remote_vault", "status": "ok", "detail": paths.remote_vault})),
+            // health_check works with a proxy-scoped token: no admin
+            // endpoint, no audit read required.
+            Ok(v) => match v.health_check().await {
+                Ok(role) => checks.push(json!({"check": "remote_vault", "status": "ok", "detail": format!("{} (token role: {role})", paths.remote_vault.as_deref().unwrap_or(""))})),
                 Err(e) => {
                     ok_all = false;
                     checks.push(json!({"check": "remote_vault", "status": "warn", "detail": e.to_string()}));
@@ -2394,8 +2657,6 @@ async fn run_doctor(
         }
     }
 
-    let ca_cert = ca_cert_opt.unwrap_or_else(|| paths.ca_cert.clone());
-    let ca_key = ca_key_opt.unwrap_or_else(|| paths.ca_key.clone());
     let ca_ok = ca_cert.exists() && ca_key.exists();
     if ca_ok {
         match load_ca(&ca_cert, &ca_key) {
@@ -2583,10 +2844,15 @@ fn handle_alias(
                 return Err(CliError::usage(format!("Alias '{name}' not found."))
                     .with_hint("Run 'pellicle alias list' to view defined aliases."));
             }
-            if !ui.dry_run {
-                save_config(cfg_path, cfg)
-                    .map_err(|e| CliError::runtime(format!("Save config failed: {e}")))?;
+            if ui.dry_run {
+                ui.info(&format!(
+                    "{} Would remove alias '{name}'. No files changed.",
+                    ui.cyan("[dry-run]")
+                ));
+                return Ok(());
             }
+            save_config(cfg_path, cfg)
+                .map_err(|e| CliError::runtime(format!("Save config failed: {e}")))?;
             ui.success(&format!("Removed alias '{name}'."));
         }
     }

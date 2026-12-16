@@ -60,7 +60,6 @@ struct PatchContext {
 struct PlanEntry {
     host: String,
     path: PathBuf,
-    format: McpConfigFormat,
     /// (server, was) pairs changed.
     changes: Vec<(String, String)>,
     /// Env entry names scrubbed or substituted, as "server:NAME".
@@ -395,7 +394,6 @@ fn plan_json(path: &Path, ctx: &PatchContext) -> Result<PlanEntry, CliError> {
         .map_err(|e| CliError::runtime(format!("Invalid JSON in {}: {e}", path.display())))?;
     let mut plan = PlanEntry {
         path: path.to_path_buf(),
-        format: McpConfigFormat::Json,
         ..Default::default()
     };
     patch_json_value(&mut doc, ctx, &mut plan)?;
@@ -415,7 +413,6 @@ fn plan_toml(path: &Path, ctx: &PatchContext) -> Result<PlanEntry, CliError> {
         .map_err(|e| CliError::runtime(format!("Invalid TOML in {}: {e}", path.display())))?;
     let mut plan = PlanEntry {
         path: path.to_path_buf(),
-        format: McpConfigFormat::Toml,
         ..Default::default()
     };
     let Some(servers) = doc.get_mut("mcp_servers").and_then(|v| v.as_table_mut()) else {

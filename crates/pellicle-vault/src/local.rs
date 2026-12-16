@@ -58,6 +58,10 @@ pub struct LocalVault {
     state: Arc<RwLock<VaultState>>,
     persist_path: Option<PathBuf>,
     master_key: Option<Zeroizing<[u8; 32]>>,
+    /// Read-only snapshot (dry-run): no lock file, no directory
+    /// creation, no chmod, and flushes are refused. Opening and
+    /// reading write nothing at all.
+    read_only: bool,
     /// Sealed bytes as last read from or written to disk, used to
     /// detect changes by other processes.
     last_sealed: StdMutex<Option<Vec<u8>>>,
@@ -167,6 +171,7 @@ impl LocalVault {
             state: Arc::new(RwLock::new(VaultState::default())),
             persist_path: None,
             master_key: None,
+            read_only: false,
             last_sealed: StdMutex::new(None),
         }
     }
@@ -201,6 +206,29 @@ impl LocalVault {
             state: Arc::new(RwLock::new(state)),
             persist_path: Some(path),
             master_key: Some(master_key),
+            read_only: false,
+            last_sealed: StdMutex::new(Some(sealed)),
+        })
+    }
+
+    /// Opens an existing vault read-only: reads and decrypts the
+    /// sealed state, writes nothing (no lock file, no directory
+    /// creation, no permission changes), and refuses flushes. Used
+    /// for --dry-run, which must write nothing.
+    pub fn open_readonly(
+        path: impl AsRef<Path>,
+        master_key: Zeroizing<[u8; 32]>,
+    ) -> Result<Self, VaultError> {
+        let path = path.as_ref().to_path_buf();
+        let sealed = fs::read(&path).map_err(|e| {
+            VaultError::Storage(format!("failed reading vault {}: {e}", path.display()))
+        })?;
+        let state = decode_state(&master_key, &sealed)?;
+        Ok(Self {
+            state: Arc::new(RwLock::new(state)),
+            persist_path: Some(path),
+            master_key: Some(master_key),
+            read_only: true,
             last_sealed: StdMutex::new(Some(sealed)),
         })
     }
@@ -212,6 +240,11 @@ impl LocalVault {
     async fn locked_state(
         &self,
     ) -> Result<(Option<FileLockGuard>, RwLockWriteGuard<'_, VaultState>), VaultError> {
+        if self.read_only {
+            // Snapshot semantics: no lock file, no reload, no writes.
+            let state = self.state.write().await;
+            return Ok((None, state));
+        }
         let guard = match &self.persist_path {
             Some(path) => Some(acquire_file_lock(path).await?),
             None => None,
@@ -247,6 +280,11 @@ impl LocalVault {
     /// `locked_state`. On failure the in-memory state is rolled back
     /// to what is on disk so memory and disk never diverge silently.
     fn flush_locked(&self, state: &mut VaultState) -> Result<(), VaultError> {
+        if self.read_only {
+            return Err(VaultError::Storage(
+                "vault opened read-only (dry-run); refusing to write".into(),
+            ));
+        }
         if let (Some(path), Some(key)) = (&self.persist_path, &self.master_key) {
             match persist_state(path, key, state) {
                 Ok(sealed) => {

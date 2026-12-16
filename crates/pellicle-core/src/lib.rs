@@ -868,6 +868,13 @@ pub trait VaultBackend: Send + Sync {
     async fn record_audit(&self, event: AuditEvent) -> Result<(), VaultError>;
 
     async fn undo_last_action(&self) -> Result<UndoResult, VaultError>;
+
+    /// Liveness and credential scope check that works with the
+    /// least-privilege proxy token: no admin endpoint, no audit read.
+    /// Returns a short role label ("local", "proxy", "admin").
+    async fn health_check(&self) -> Result<String, VaultError> {
+        Ok("local".to_string())
+    }
 }
 
 /// Scans arbitrary byte slices for Pellicle placeholder tokens (`pl_ph_...`).

@@ -373,6 +373,15 @@ async fn handle_vault_http(
         }
     };
 
+    if method == Method::GET && path == "/v1/whoami" {
+        // Doctor and liveness checks with a proxy-scoped token: no
+        // admin endpoint and no audit read required.
+        return Ok(json_response(
+            StatusCode::OK,
+            &serde_json::json!({ "role": if is_admin { "admin" } else { "proxy" } }),
+        ));
+    }
+
     // Proxy-scoped endpoints (least privilege: cannot list or extract secrets, cannot mint/revoke leases)
     if method == Method::POST && path == "/v1/resolve" {
         if !limiter.allow(peer.ip(), "resolve", cfg.resolve_rate_limit_per_minute) {

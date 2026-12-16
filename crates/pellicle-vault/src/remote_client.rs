@@ -259,4 +259,14 @@ impl VaultBackend for RemoteVaultClient {
         self.request_json::<(), _>(Method::POST, "/v1/undo", None)
             .await
     }
+
+    async fn health_check(&self) -> Result<String, VaultError> {
+        let value: serde_json::Value =
+            self.request_json::<(), _>(Method::GET, "/v1/whoami", None).await?;
+        Ok(value
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string())
+    }
 }

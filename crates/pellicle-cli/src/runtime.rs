@@ -36,6 +36,7 @@ pub struct RunOptions {
     pub agent: String,
     pub no_ca_env: bool,
     pub exfil_mode: ExfilMode,
+    pub lease_failure_mode: LeaseFailureMode,
     /// Extra env var names to pass to the child. Credential shaped
     /// names are refused; see pellicle_core::sanitize_child_env.
     pub pass_env: Vec<String>,
@@ -326,6 +327,19 @@ pub async fn run_with_pellicle(
         opts.command.clone()
     };
 
+    if ui.dry_run {
+        // Before build_ca_bundle: dry-run writes nothing, not even
+        // the combined CA bundle.
+        ui.info(&format!(
+            "{} Would issue a lease for [{}] (ttl={}s) and run: {}",
+            ui.cyan("[dry-run]"),
+            secret_ids.join(", "),
+            opts.ttl_secs,
+            command.join(" ")
+        ));
+        return Ok(());
+    }
+
     // Load CA via the CLI helper contract: caller already validated paths exist.
     let cert = fs::read_to_string(ca_cert)
         .map_err(|e| CliError::runtime(format!("Failed reading CA cert: {e}")))?;
@@ -340,17 +354,6 @@ pub async fn run_with_pellicle(
     } else {
         Some(build_ca_bundle(ca_cert)?)
     };
-
-    if ui.dry_run {
-        ui.info(&format!(
-            "{} Would issue a lease for [{}] (ttl={}s) and run: {}",
-            ui.cyan("[dry-run]"),
-            secret_ids.join(", "),
-            opts.ttl_secs,
-            command.join(" ")
-        ));
-        return Ok(());
-    }
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -382,7 +385,7 @@ pub async fn run_with_pellicle(
             ProxyConfig {
                 default_lease_token: Some(lease_token),
                 exfil_mode,
-                lease_failure_mode: LeaseFailureMode::FailClosed,
+                lease_failure_mode: opts.lease_failure_mode,
                 upstream_ca_pem: None,
                 allow_private_ips: opts.allow_private_ips,
                 ..Default::default()
@@ -465,6 +468,8 @@ pub struct SandboxOptions {
     pub keep: bool,
     pub pass_env: Vec<String>,
     pub allow_private_ips: bool,
+    pub exfil_mode: ExfilMode,
+    pub lease_failure_mode: LeaseFailureMode,
     pub command: Vec<String>,
 }
 
@@ -601,6 +606,14 @@ async fn run_sandbox_linux(
     ui: &Ui,
     opts: SandboxOptions,
 ) -> Result<(), CliError> {
+    if ui.dry_run {
+        ui.info(&format!(
+            "{} Would build a network namespace with transparent egress and run: {}",
+            ui.cyan("[dry-run]"),
+            opts.command.join(" ")
+        ));
+        return Ok(());
+    }
     let uid_out = std::process::Command::new("id")
         .arg("-u")
         .output()
@@ -643,15 +656,6 @@ async fn run_sandbox_linux(
     } else {
         Some(build_ca_bundle(ca_cert)?)
     };
-
-    if ui.dry_run {
-        ui.info(&format!(
-            "{} Would build a network namespace with transparent egress and run: {}",
-            ui.cyan("[dry-run]"),
-            opts.command.join(" ")
-        ));
-        return Ok(());
-    }
 
     let lease = vault
         .issue_lease(IssueLeaseInput {
@@ -767,8 +771,8 @@ async fn run_sandbox_linux(
             ca,
             ProxyConfig {
                 default_lease_token: Some(lease_token),
-                exfil_mode: ExfilMode::PassthroughDummy,
-                lease_failure_mode: LeaseFailureMode::FailClosed,
+                exfil_mode: opts.exfil_mode,
+                lease_failure_mode: opts.lease_failure_mode,
                 upstream_ca_pem: None,
                 // Transparent clients cannot present credentials;
                 // bind to the namespace child address only.

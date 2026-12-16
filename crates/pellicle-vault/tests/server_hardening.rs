@@ -242,3 +242,15 @@ async fn audit_events_server_stamped_capped_and_not_forgeable_by_proxy() {
     let (status, _) = http(addr, "POST", "/v1/audit", Some(PROXY), &huge).await;
     assert_eq!(status, 413, "oversized audit body");
 }
+
+#[tokio::test]
+async fn whoami_works_with_proxy_token_for_doctor() {
+    let (addr, _vault) = spawn_server(config()).await;
+    let client = RemoteVaultClient::new(&format!("http://{addr}"), PROXY, None).unwrap();
+    // Doctor path: proxy-scoped token, no admin audit requirement.
+    assert_eq!(client.health_check().await.unwrap(), "proxy");
+    // But audit listing stays admin-only.
+    assert!(client.list_audit(1).await.is_err());
+    let admin = RemoteVaultClient::new(&format!("http://{addr}"), ADMIN, None).unwrap();
+    assert_eq!(admin.health_check().await.unwrap(), "admin");
+}
