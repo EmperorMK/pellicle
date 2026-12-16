@@ -127,19 +127,74 @@ pub fn sanitize_child_env(pass_through: &[String]) -> (BTreeMap<String, String>,
     sanitize_child_env_from(std::env::vars(), pass_through)
 }
 
-/// Creates `dir` (and parents) and restricts the leaf directory to
-/// mode 0700 on Unix. An existing directory is also tightened to 0700:
-/// the state directory holds the vault, master key and CA key, so a
-/// permissive mode is never intentional.
+/// Fsyncs a directory so a creation or rename inside it is durable.
+pub fn fsync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn refuse_symlink(path: &Path, what: &str) -> io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to write {what} through symlink {}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Creates `dir` (and parents) and enforces mode 0700 on Unix. A
+/// symlinked state directory is refused: state must live where the
+/// operator pointed, not where a planted link redirects it. An
+/// existing directory is tightened to 0700 and the mode is verified,
+/// because the state directory holds the vault, master key, and CA
+/// key, so a permissive mode is never intentional.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     if dir.as_os_str().is_empty() {
         return Ok(());
     }
+    refuse_symlink(dir, "state directory")?;
     fs::create_dir_all(dir)?;
+    refuse_symlink(dir, "state directory")?;
+    if !fs::metadata(dir)?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("state path {} is not a directory", dir.display()),
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        let mode = fs::metadata(dir)?.permissions().mode() & 0o777;
+        if mode != 0o700 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "state directory {} has mode {mode:o}, want 700",
+                    dir.display()
+                ),
+            ));
+        }
+        fsync_dir(parent_dir(dir))?;
     }
     Ok(())
 }
@@ -153,98 +208,65 @@ pub fn ensure_private_parent(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Creates a new private file (mode 0600 on Unix) with `O_EXCL`, writes
-/// `contents`, and fsyncs before returning. Fails if the file already
-/// exists, so an attacker planted symlink or pre-created file at a key
-/// path is never silently followed or overwritten.
-pub fn write_private_file_exclusive(path: &Path, contents: &[u8]) -> io::Result<()> {
-    ensure_private_parent(path)?;
+fn open_exclusive(path: &Path, mode: u32) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        // O_NOFOLLOW on top of O_EXCL: a planted symlink at a key
+        // path is never followed, even in a race.
+        opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = opts.open(path)?;
-    file.write_all(contents)?;
-    file.sync_all()?;
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+    }
+    opts.open(path)
 }
 
-/// Writes a private file (mode 0600 on Unix), replacing any existing
-/// contents. Permissions are tightened before the new contents land,
-/// so a previously world readable key file is never briefly readable
-/// with fresh key material in it. Refuses to follow a symlink at
-/// `path`.
-pub fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+/// Creates a new file with the given Unix mode using O_EXCL (and
+/// O_NOFOLLOW on Unix), writes `contents`, fsyncs the file and its
+/// directory. Fails if the file already exists.
+pub fn write_file_exclusive(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
     ensure_private_parent(path)?;
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("refusing to write private file through symlink {}", path.display()),
-            ));
-        }
-    }
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file: File = opts.open(path)?;
+    refuse_symlink(path, "file")?;
+    let mut file = open_exclusive(path, mode)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
     }
     file.write_all(contents)?;
     file.sync_all()?;
-    Ok(())
+    drop(file);
+    fsync_dir(parent_dir(path))
 }
 
-/// Atomically writes `contents` to `path` with the given Unix mode:
-/// unpredictable temp file in the same directory (O_EXCL), fsync,
-/// rename over the target, fsync the directory. A crash or a
-/// concurrent reader never sees a half-written file. If `path` is a
-/// symlink, the link target is replaced atomically and the symlink
-/// itself is preserved (dotfiles setups keep working).
-pub fn write_file_atomic(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
-    let target = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-        }
-        _ => path.to_path_buf(),
-    };
-    let dir = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+/// Creates a new private file (mode 0600 on Unix) with `O_EXCL`,
+/// writes `contents`, and fsyncs file and directory before
+/// returning. Fails if the file already exists, so an attacker
+/// planted symlink or pre-created file at a key path is never
+/// silently followed or overwritten.
+pub fn write_private_file_exclusive(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_file_exclusive(path, contents, 0o600)
+}
+
+fn atomic_write(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
+    let dir = parent_dir(path);
     fs::create_dir_all(dir)?;
-    let base = target
+    let base = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_string());
     let mut last_err: Option<io::Error> = None;
-    for attempt in 0..16u32 {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp = dir.join(format!(
-            ".{base}.tmp.{}.{nanos}.{attempt}",
-            std::process::id()
-        ));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(mode);
-        }
-        let mut file = match opts.open(&tmp) {
+    for _ in 0..16 {
+        // Unpredictable temp name from the OS RNG, created O_EXCL:
+        // a pre-planted temp path cannot be followed or guessed.
+        let mut random = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut random);
+        let tmp = dir.join(format!(".{base}.tmp.{}", hex::encode(random)));
+        let mut file = match open_exclusive(&tmp, mode) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 last_err = Some(e);
@@ -255,7 +277,10 @@ pub fn write_file_atomic(path: &Path, contents: &[u8], mode: u32) -> io::Result<
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(mode))?;
+            if let Err(e) = file.set_permissions(fs::Permissions::from_mode(mode)) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
         }
         let write_result = file.write_all(contents).and_then(|()| file.sync_all());
         drop(file);
@@ -263,19 +288,50 @@ pub fn write_file_atomic(path: &Path, contents: &[u8], mode: u32) -> io::Result<
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-        if let Err(e) = fs::rename(&tmp, &target) {
+        if let Err(e) = fs::rename(&tmp, path) {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-        #[cfg(unix)]
-        {
-            if let Ok(dir_file) = File::open(dir) {
-                let _ = dir_file.sync_all();
-            }
-        }
-        return Ok(());
+        return fsync_dir(dir);
     }
     Err(last_err.unwrap_or_else(|| io::Error::other("could not create temp file")))
+}
+
+/// Writes a private file (mode 0600 on Unix), replacing any existing
+/// contents atomically: unpredictable O_EXCL temp file, fsync,
+/// rename, fsync directory. Refuses to write through a symlink, so
+/// state files (keys, CA key, tokens) cannot be redirected.
+pub fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    ensure_private_parent(path)?;
+    refuse_symlink(path, "private file")?;
+    atomic_write(path, contents, 0o600)
+}
+
+/// Atomically writes a state file with the given Unix mode,
+/// refusing symlinks at the target. Use for everything Pellicle
+/// owns: config, CA cert and bundle, placeholder env files, token
+/// files. Temp names are unpredictable, the temp file is O_EXCL,
+/// and both file and directory are fsynced.
+pub fn write_state_file_atomic(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
+    refuse_symlink(path, "state file")?;
+    atomic_write(path, contents, mode)
+}
+
+/// Atomically writes `contents` to `path` with the given Unix mode:
+/// unpredictable temp file in the same directory (O_EXCL), fsync,
+/// rename over the target, fsync the directory. If `path` is a
+/// symlink, the link target is replaced atomically and the symlink
+/// itself is preserved. This variant is only for files the operator
+/// owns outside Pellicle state, such as MCP host configs in a
+/// dotfiles setup; Pellicle state uses `write_state_file_atomic`.
+pub fn write_file_atomic(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
+    let target = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    };
+    atomic_write(&target, contents, mode)
 }
 
 /// True when two paths live in the same directory, comparing
@@ -381,6 +437,44 @@ mod tests {
         assert_eq!(mode, 0o600);
         assert_eq!(fs::read(&key).unwrap(), b"cafe");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_writes_refuse_symlinks_and_private_dir_is_enforced() {
+        let base = std::env::temp_dir().join(format!("pellicle_sym_{}", crate::generate_id("t")));
+        let dir = base.join("state");
+        ensure_private_dir(&dir).unwrap();
+        let outside = base.join("outside.txt");
+        fs::write(&outside, b"original").unwrap();
+        let link = dir.join("ca.key");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(write_private_file(&link, b"secret").is_err());
+        assert!(write_state_file_atomic(&link, b"secret", 0o600).is_err());
+        assert!(write_private_file_exclusive(&link, b"secret").is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"original");
+
+        // A symlinked state directory is refused, not followed.
+        let dir_link = base.join("state-link");
+        std::os::unix::fs::symlink(&dir, &dir_link).unwrap();
+        assert!(ensure_private_dir(&dir_link).is_err());
+
+        // Atomic state write lands with the requested mode and no
+        // temp files are left behind.
+        let target = dir.join("config.toml");
+        write_state_file_atomic(&target, b"x = 1\n", 0o600).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
         let _ = fs::remove_dir_all(&base);
     }
 

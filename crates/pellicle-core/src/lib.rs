@@ -12,9 +12,10 @@ pub mod local_isolation;
 pub mod tls;
 
 pub use local_isolation::{
-    ensure_private_dir, ensure_private_parent, is_sensitive_env_name, same_directory,
-    sanitize_child_env, sanitize_child_env_from, write_file_atomic, write_private_file,
-    write_private_file_exclusive, CHILD_ENV_ALLOWLIST, CHILD_ENV_HARD_DENY,
+    ensure_private_dir, ensure_private_parent, fsync_dir, is_sensitive_env_name, same_directory,
+    sanitize_child_env, sanitize_child_env_from, write_file_atomic, write_file_exclusive,
+    write_private_file, write_private_file_exclusive, write_state_file_atomic, CHILD_ENV_ALLOWLIST,
+    CHILD_ENV_HARD_DENY,
 };
 
 pub use tls::install_pq_provider;

@@ -11,7 +11,9 @@
 //! host config: it lives in a 0600 token file and the config only
 //! references the file path. `mcp-uninstall` reverses the wrapping.
 use crate::ui::{CliError, OutputFormat, Ui};
-use pellicle_core::{ensure_private_dir, is_sensitive_env_name, write_file_atomic};
+use pellicle_core::{
+    ensure_private_dir, is_sensitive_env_name, write_file_atomic, write_state_file_atomic,
+};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
@@ -166,20 +168,16 @@ fn env_entry_action(
     }
     if let Some(placeholder) = ctx.placeholder_env.get(name) {
         if value != Some(placeholder.as_str()) {
-            scrubbed.push(format!("{server}:{name} (real key replaced with placeholder)"));
+            scrubbed.push(format!(
+                "{server}:{name} (real key replaced with placeholder)"
+            ));
             return Some(Some(placeholder.clone()));
         }
         return None;
     }
     if is_sensitive_env_name(name) {
         match value {
-            Some(v)
-                if v.starts_with("pl_ph_")
-                    || v.starts_with("${")
-                    || v.is_empty() =>
-            {
-                None
-            }
+            Some(v) if v.starts_with("pl_ph_") || v.starts_with("${") || v.is_empty() => None,
             _ => {
                 scrubbed.push(format!(
                     "{server}:{name} (credential shaped env entry removed; register the secret and re-run to substitute a placeholder)"
@@ -317,7 +315,9 @@ fn patch_json_entry(
             }
             if let Some(env) = obj.get_mut("env").and_then(|v| v.as_object_mut()) {
                 let want = token_file.display().to_string();
-                if env.get("PELLICLE_LEASE_TOKEN_FILE").and_then(|v| v.as_str())
+                if env
+                    .get("PELLICLE_LEASE_TOKEN_FILE")
+                    .and_then(|v| v.as_str())
                     != Some(want.as_str())
                 {
                     env.insert("PELLICLE_LEASE_TOKEN_FILE".into(), json!(want));
@@ -359,9 +359,7 @@ fn patch_json_value(
                                 // map elsewhere is left alone.
                                 let looks_like_server = entry
                                     .as_object()
-                                    .map(|o| {
-                                        o.contains_key("command") || o.contains_key("url")
-                                    })
+                                    .map(|o| o.contains_key("command") || o.contains_key("url"))
                                     .unwrap_or(false);
                                 if looks_like_server {
                                     patch_json_entry(&name, entry, ctx, plan)?;
@@ -465,10 +463,7 @@ fn plan_toml(path: &Path, ctx: &PatchContext) -> Result<PlanEntry, CliError> {
                 if let Some(sep) = args.iter().position(|a| a == "--") {
                     if let Some(orig_command) = args.get(sep + 1) {
                         let orig_args: Vec<String> = args[sep + 2..].to_vec();
-                        table.insert(
-                            "command".into(),
-                            toml::Value::String(orig_command.clone()),
-                        );
+                        table.insert("command".into(), toml::Value::String(orig_command.clone()));
                         table.insert(
                             "args".into(),
                             toml::Value::Array(
@@ -542,7 +537,9 @@ fn plan_toml(path: &Path, ctx: &PatchContext) -> Result<PlanEntry, CliError> {
                 }
                 if let Some(env) = table.get_mut("env").and_then(|v| v.as_table_mut()) {
                     let want = token_file.display().to_string();
-                    if env.get("PELLICLE_LEASE_TOKEN_FILE").and_then(|v| v.as_str())
+                    if env
+                        .get("PELLICLE_LEASE_TOKEN_FILE")
+                        .and_then(|v| v.as_str())
                         != Some(want.as_str())
                     {
                         env.insert(
@@ -555,7 +552,8 @@ fn plan_toml(path: &Path, ctx: &PatchContext) -> Result<PlanEntry, CliError> {
             }
         }
         if changed {
-            plan.changes.push((name.clone(), old_command(&command, &args)));
+            plan.changes
+                .push((name.clone(), old_command(&command, &args)));
         }
     }
     if !plan.changes.is_empty() {
@@ -585,13 +583,13 @@ fn write_plan(plan: &PlanEntry, no_backup: bool) -> Result<(), CliError> {
     };
     if !no_backup {
         let original = fs::read(&plan.path).map_err(|e| {
-            CliError::runtime(format!("Failed reading {} for backup: {e}", plan.path.display()))
-        })?;
-        write_file_atomic(&backup_path(&plan.path), &original, 0o600).map_err(|e| {
             CliError::runtime(format!(
-                "Failed backing up {}: {e}",
+                "Failed reading {} for backup: {e}",
                 plan.path.display()
             ))
+        })?;
+        write_file_atomic(&backup_path(&plan.path), &original, 0o600).map_err(|e| {
+            CliError::runtime(format!("Failed backing up {}: {e}", plan.path.display()))
         })?;
     }
     #[cfg(unix)]
@@ -604,9 +602,8 @@ fn write_plan(plan: &PlanEntry, no_backup: bool) -> Result<(), CliError> {
     };
     #[cfg(not(unix))]
     let mode = 0o600;
-    write_file_atomic(&plan.path, content.as_bytes(), mode).map_err(|e| {
-        CliError::runtime(format!("Failed writing {}: {e}", plan.path.display()))
-    })
+    write_file_atomic(&plan.path, content.as_bytes(), mode)
+        .map_err(|e| CliError::runtime(format!("Failed writing {}: {e}", plan.path.display())))
 }
 
 fn absolute(path: &Path) -> PathBuf {
@@ -656,10 +653,12 @@ pub fn run_mcp_install(opts: McpInstallOptions, ui: &Ui) -> Result<(), CliError>
         }
     };
     if targets.is_empty() {
-        return Err(CliError::not_initialized(
-            "No MCP host configuration found on this machine.",
-        )
-        .with_hint("Pass --host <name> or --config <path> once the host has written its config."));
+        return Err(
+            CliError::not_initialized("No MCP host configuration found on this machine.")
+                .with_hint(
+                    "Pass --host <name> or --config <path> once the host has written its config.",
+                ),
+        );
     }
 
     // Lease token handling: the token goes in a 0600 file, the host
@@ -687,11 +686,12 @@ pub fn run_mcp_install(opts: McpInstallOptions, ui: &Ui) -> Result<(), CliError>
     let mut plans: Vec<PlanEntry> = Vec::new();
     for t in &targets {
         if !t.path.exists() {
-            return Err(
-                CliError::not_initialized(format!("MCP config not found for '{}'.", t.name))
-                    .with_location(t.path.display().to_string())
-                    .with_hint("Start the host once so it writes its config, or pass --config <path>."),
-            );
+            return Err(CliError::not_initialized(format!(
+                "MCP config not found for '{}'.",
+                t.name
+            ))
+            .with_location(t.path.display().to_string())
+            .with_hint("Start the host once so it writes its config, or pass --config <path>."));
         }
         let mut plan = match t.format {
             McpConfigFormat::Json => plan_json(&t.path, &ctx)?,
@@ -788,12 +788,14 @@ pub fn run_mcp_install(opts: McpInstallOptions, ui: &Ui) -> Result<(), CliError>
                 CliError::runtime(format!("Failed creating {}: {e}", parent.display()))
             })?;
         }
-        write_file_atomic(token_file, format!("{token}\n").as_bytes(), 0o600).map_err(|e| {
-            CliError::runtime(format!(
-                "Failed writing lease token file {}: {e}",
-                token_file.display()
-            ))
-        })?;
+        write_state_file_atomic(token_file, format!("{token}\n").as_bytes(), 0o600).map_err(
+            |e| {
+                CliError::runtime(format!(
+                    "Failed writing lease token file {}: {e}",
+                    token_file.display()
+                ))
+            },
+        )?;
     } else if let Some(token_file) = &lease_token_file {
         if !token_file.exists() {
             ui.warn(&format!(

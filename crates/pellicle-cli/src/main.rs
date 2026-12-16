@@ -9,15 +9,16 @@ use config::{
     expand_user_alias, load_config, resolve_config, save_config, PellicleConfig, ProfileConfig,
 };
 use pellicle_core::{
-    ensure_private_dir, now_unix_secs, same_directory, write_private_file,
-    write_private_file_exclusive, AuditEventKind, ExfilMode, HostPin, IssueLeaseInput,
-    LeaseFailureMode, McpPin, RegisterSecretInput, TargetContext, ResolveRequest, VaultBackend,
+    ensure_private_dir, now_unix_secs, same_directory, write_file_exclusive, write_private_file,
+    write_private_file_exclusive, write_state_file_atomic, AuditEventKind, ExfilMode, HostPin,
+    IssueLeaseInput, LeaseFailureMode, McpPin, RegisterSecretInput, ResolveRequest, TargetContext,
+    VaultBackend,
 };
 use pellicle_mcp::{run_stdio_mcp_wrapper, start_http_mcp_proxy, McpInterceptorConfig};
-use pellicle_proxy::{start_mitm_proxy, CertificateAuthority, ProxyConfig};
+use pellicle_proxy::{cert_fingerprint_pem, start_mitm_proxy, CertificateAuthority, ProxyConfig};
 use pellicle_vault::{
-    decode_master_key_hex, generate_master_key, start_vault_server,
-    validate_vault_server_config, LocalVault, RemoteVaultClient, VaultServerConfig,
+    decode_master_key_hex, generate_master_key, start_vault_server, validate_vault_server_config,
+    LocalVault, RemoteVaultClient, VaultServerConfig,
 };
 use serde_json::json;
 use std::fs;
@@ -188,9 +189,7 @@ enum Commands {
     },
 
     /// Render fake placeholder .env entries for the agent/container
-    #[command(
-        after_help = "Examples:\n  pellicle env\n  pellicle env --out .env.agent"
-    )]
+    #[command(after_help = "Examples:\n  pellicle env\n  pellicle env --out .env.agent")]
     Env {
         /// Optional path to write .env file instead of stdout
         #[arg(long)]
@@ -232,7 +231,11 @@ enum Commands {
         ca_key: Option<PathBuf>,
 
         /// Default capability lease token bound to this proxy listener
-        #[arg(long, env = "PELLICLE_LEASE_TOKEN", conflicts_with = "lease_token_file")]
+        #[arg(
+            long,
+            env = "PELLICLE_LEASE_TOKEN",
+            conflicts_with = "lease_token_file"
+        )]
         lease_token: Option<String>,
         /// File (mode 0600) holding the lease token, instead of
         /// passing it on the command line or in the environment
@@ -274,7 +277,11 @@ enum Commands {
     McpWrap {
         #[arg(long)]
         server_id: String,
-        #[arg(long, env = "PELLICLE_LEASE_TOKEN", conflicts_with = "lease_token_file")]
+        #[arg(
+            long,
+            env = "PELLICLE_LEASE_TOKEN",
+            conflicts_with = "lease_token_file"
+        )]
         lease_token: Option<String>,
         /// File (mode 0600) holding the lease token
         #[arg(long, env = "PELLICLE_LEASE_TOKEN_FILE")]
@@ -307,7 +314,11 @@ enum Commands {
         server_id: String,
         #[arg(long)]
         upstream: String,
-        #[arg(long, env = "PELLICLE_LEASE_TOKEN", conflicts_with = "lease_token_file")]
+        #[arg(
+            long,
+            env = "PELLICLE_LEASE_TOKEN",
+            conflicts_with = "lease_token_file"
+        )]
         lease_token: Option<String>,
         /// File (mode 0600) holding the lease token
         #[arg(long, env = "PELLICLE_LEASE_TOKEN_FILE")]
@@ -621,7 +632,9 @@ enum LeaseAction {
 enum ProfileAction {
     #[command(visible_alias = "ls")]
     List,
-    Use { name: String },
+    Use {
+        name: String,
+    },
     Create {
         name: String,
         #[arg(long = "profile-vault")]
@@ -667,11 +680,7 @@ fn resolve_paths(cli: &Cli, cfg: &PellicleConfig) -> (String, EffectivePaths) {
         .profile
         .clone()
         .unwrap_or_else(|| cfg.active_profile.clone());
-    let prof = cfg
-        .profiles
-        .get(&profile_name)
-        .cloned()
-        .unwrap_or_default();
+    let prof = cfg.profiles.get(&profile_name).cloned().unwrap_or_default();
 
     let vault = cli
         .vault
@@ -693,8 +702,14 @@ fn resolve_paths(cli: &Cli, cfg: &PellicleConfig) -> (String, EffectivePaths) {
         .clone()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(".pellicle/ca.key"));
-    let remote_vault = cli.remote_vault.clone().or_else(|| prof.remote_vault.clone());
-    let vault_ca = cli.vault_ca.clone().or_else(|| prof.vault_ca.clone().map(PathBuf::from));
+    let remote_vault = cli
+        .remote_vault
+        .clone()
+        .or_else(|| prof.remote_vault.clone());
+    let vault_ca = cli
+        .vault_ca
+        .clone()
+        .or_else(|| prof.vault_ca.clone().map(PathBuf::from));
     let default_listen = prof
         .listen
         .clone()
@@ -702,11 +717,7 @@ fn resolve_paths(cli: &Cli, cfg: &PellicleConfig) -> (String, EffectivePaths) {
     // Validated at config load; unwrap_or_default is only a belt to
     // the braces for configs constructed in code.
     let exfil_mode = prof.exfil_mode().ok().flatten().unwrap_or_default();
-    let lease_failure_mode = prof
-        .lease_failure_mode()
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let lease_failure_mode = prof.lease_failure_mode().ok().flatten().unwrap_or_default();
 
     (
         profile_name,
@@ -790,9 +801,8 @@ fn load_or_create_master_key(
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             // Another process created it first; load theirs so both
             // processes agree on the key.
-            let content = fs::read_to_string(key_file).map_err(|e| {
-                CliError::runtime(format!("Could not read master key file: {e}"))
-            })?;
+            let content = fs::read_to_string(key_file)
+                .map_err(|e| CliError::runtime(format!("Could not read master key file: {e}")))?;
             decode_master_key_hex(&content).map_err(CliError::from_vault_error)
         }
         Err(e) => Err(CliError::runtime(format!("Failed writing master key: {e}"))),
@@ -823,8 +833,12 @@ fn open_backend(
         return Ok(Arc::new(client));
     }
 
-    let key = load_or_create_master_key(&cli.master_key, &paths.key_file, false, Some(&paths.vault))?;
-    ui.verbose(&format!("Opening encrypted vault {}", paths.vault.display()));
+    let key =
+        load_or_create_master_key(&cli.master_key, &paths.key_file, false, Some(&paths.vault))?;
+    ui.verbose(&format!(
+        "Opening encrypted vault {}",
+        paths.vault.display()
+    ));
     if ui.dry_run {
         // Dry-run writes nothing: no vault creation, no lock file,
         // no directory creation, no chmod. Read-only snapshot only.
@@ -835,8 +849,8 @@ fn open_backend(
             .with_location(paths.vault.display().to_string())
             .with_hint("Run 'pellicle init' first; --dry-run does not create it."));
         }
-        let vault = LocalVault::open_readonly(&paths.vault, key)
-            .map_err(CliError::from_vault_error)?;
+        let vault =
+            LocalVault::open_readonly(&paths.vault, key).map_err(CliError::from_vault_error)?;
         return Ok(Arc::new(vault));
     }
     let vault =
@@ -914,14 +928,18 @@ fn resolve_lease_token(
 
 fn load_ca(cert_path: &Path, key_path: &Path) -> Result<Arc<CertificateAuthority>, CliError> {
     if !cert_path.exists() {
-        return Err(CliError::not_initialized("MITM Root CA certificate not found.")
-            .with_location(cert_path.display().to_string())
-            .with_hint("Run 'pellicle init' to generate a local Root CA, or pass --ca-cert."));
+        return Err(
+            CliError::not_initialized("MITM Root CA certificate not found.")
+                .with_location(cert_path.display().to_string())
+                .with_hint("Run 'pellicle init' to generate a local Root CA, or pass --ca-cert."),
+        );
     }
     if !key_path.exists() {
-        return Err(CliError::not_initialized("MITM Root CA private key not found.")
-            .with_location(key_path.display().to_string())
-            .with_hint("Run 'pellicle init' on the proxy host, or pass --ca-key."));
+        return Err(
+            CliError::not_initialized("MITM Root CA private key not found.")
+                .with_location(key_path.display().to_string())
+                .with_hint("Run 'pellicle init' on the proxy host, or pass --ca-key."),
+        );
     }
     let cert = fs::read_to_string(cert_path)
         .map_err(|e| CliError::runtime(format!("Failed reading CA cert: {e}")))?;
@@ -979,10 +997,35 @@ fn suggest_similar_command(raw_args: &[String]) -> Option<&'static str> {
 /// may be a user alias, so --config after it is not peeked either.
 fn peek_config_arg(args: &[String]) -> Option<PathBuf> {
     const KNOWN_SUBCOMMANDS: &[&str] = &[
-        "quickstart", "setup", "tutorial", "doctor", "init", "secret", "s", "env", "lease",
-        "l", "undo", "audit", "logs", "proxy", "p", "mcp-wrap", "mcp-http", "run", "shell",
-        "trust", "sandbox", "egress", "vaultd", "profile", "prof", "alias", "config",
-        "completions", "comp",
+        "quickstart",
+        "setup",
+        "tutorial",
+        "doctor",
+        "init",
+        "secret",
+        "s",
+        "env",
+        "lease",
+        "l",
+        "undo",
+        "audit",
+        "logs",
+        "proxy",
+        "p",
+        "mcp-wrap",
+        "mcp-http",
+        "run",
+        "shell",
+        "trust",
+        "sandbox",
+        "egress",
+        "vaultd",
+        "profile",
+        "prof",
+        "alias",
+        "config",
+        "completions",
+        "comp",
     ];
     let mut i = 1;
     let mut seen_subcommand = false;
@@ -1128,8 +1171,7 @@ async fn main() {
     };
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| filter.into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| filter.into()),
         )
         .with_writer(std::io::stderr)
         .init();
@@ -1209,7 +1251,9 @@ async fn run_cli(
             generate(sh, &mut cmd, "pellicle", &mut buf);
             if let Err(e) = io::stdout().write_all(&buf) {
                 if e.kind() != io::ErrorKind::BrokenPipe {
-                    return Err(CliError::runtime(format!("Failed writing completions: {e}")));
+                    return Err(CliError::runtime(format!(
+                        "Failed writing completions: {e}"
+                    )));
                 }
             }
             return Ok(());
@@ -1321,9 +1365,15 @@ async fn run_cli(
                 ));
                 return Ok(());
             }
-            let key = load_or_create_master_key(&cli.master_key, &paths.key_file, false, Some(&paths.vault))?;
+            let key = load_or_create_master_key(
+                &cli.master_key,
+                &paths.key_file,
+                false,
+                Some(&paths.vault),
+            )?;
             let vault: Arc<dyn VaultBackend> = Arc::new(
-                LocalVault::open_or_create(&paths.vault, key).map_err(CliError::from_vault_error)?,
+                LocalVault::open_or_create(&paths.vault, key)
+                    .map_err(CliError::from_vault_error)?,
             );
             let cert_pem = tls_cert
                 .as_ref()
@@ -1491,7 +1541,9 @@ async fn run_cli(
                         ui.warn("Pin wildcard: host pins match ANY port (--pin-any-port).");
                     }
                     if pin_methods.is_empty() {
-                        ui.warn("Pin wildcard: host pins match ANY method. Narrow with --pin-method.");
+                        ui.warn(
+                            "Pin wildcard: host pins match ANY method. Narrow with --pin-method.",
+                        );
                     }
                     if pin_paths.is_empty() {
                         ui.warn("Pin wildcard: host pins match ANY path. Narrow with --pin-path.");
@@ -1556,12 +1608,18 @@ async fn run_cli(
                     ui.info(&format!(
                         "  Next: run {} to export fake .env tokens, or {} to grant access.",
                         ui.cyan("pellicle env --out .env.agent"),
-                        ui.cyan(&format!("pellicle lease issue --agent worker --secret {}", meta.id))
+                        ui.cyan(&format!(
+                            "pellicle lease issue --agent worker --secret {}",
+                            meta.id
+                        ))
                     ));
                 }
             }
             SecretAction::List => {
-                let list = vault.list_secrets().await.map_err(CliError::from_vault_error)?;
+                let list = vault
+                    .list_secrets()
+                    .await
+                    .map_err(CliError::from_vault_error)?;
                 if matches!(ui.format, OutputFormat::Json | OutputFormat::Yaml) {
                     ui.print_structured(&list)?;
                 } else if list.is_empty() {
@@ -1611,8 +1669,12 @@ async fn run_cli(
                 let confirmed = ui.confirm_destructive(
                     &format!("remove secret '{id}'"),
                     &[
-                        format!("Secret '{id}' will be removed from {}", paths.vault.display()),
-                        "Any agent using its placeholder will stop receiving credentials".to_string(),
+                        format!(
+                            "Secret '{id}' will be removed from {}",
+                            paths.vault.display()
+                        ),
+                        "Any agent using its placeholder will stop receiving credentials"
+                            .to_string(),
                         "Reversible immediately with 'pellicle undo'".to_string(),
                     ],
                 )?;
@@ -1639,7 +1701,9 @@ async fn run_cli(
                 .await
                 .map_err(CliError::from_vault_error)?;
             let mut rendered = String::new();
-            rendered.push_str("# Pellicle placeholder .env: safe dummy tokens only, zero real secrets\n");
+            rendered.push_str(
+                "# Pellicle placeholder .env: safe dummy tokens only, zero real secrets\n",
+            );
             for (k, v) in &env_map {
                 rendered.push_str(&format!("{k}={v}\n"));
             }
@@ -1647,7 +1711,11 @@ async fn run_cli(
                 if path.exists() {
                     let ok = ui.confirm_destructive(
                         &format!("overwrite {}", path.display()),
-                        &[format!("Will replace existing {} with {} placeholder entry/entries", path.display(), env_map.len())],
+                        &[format!(
+                            "Will replace existing {} with {} placeholder entry/entries",
+                            path.display(),
+                            env_map.len()
+                        )],
                     )?;
                     if !ok {
                         if !ui.dry_run {
@@ -1664,8 +1732,9 @@ async fn run_cli(
                     ));
                     return Ok(());
                 }
-                fs::write(&path, &rendered)
-                    .map_err(|e| CliError::runtime(format!("Failed writing {}: {e}", path.display())))?;
+                write_state_file_atomic(&path, rendered.as_bytes(), 0o600).map_err(|e| {
+                    CliError::runtime(format!("Failed writing {}: {e}", path.display()))
+                })?;
                 ui.success(&format!(
                     "Wrote {} fake placeholder token(s) to {}",
                     env_map.len(),
@@ -1678,47 +1747,51 @@ async fn run_cli(
                 }
             }
         }
-        Commands::Lease { action } => match action {
-            LeaseAction::Issue {
-                agent,
-                secrets,
-                hosts,
-                mcp_tools,
-                ttl_secs,
-                max_uses,
-            } => {
-                let agent = match agent {
-                    Some(a) => a,
-                    None => {
-                        let a = ui.prompt_text("Agent / worker ID", Some("worker-1"))?;
-                        if a.is_empty() {
-                            return Err(CliError::usage("Agent ID cannot be empty."));
+        Commands::Lease { action } => {
+            match action {
+                LeaseAction::Issue {
+                    agent,
+                    secrets,
+                    hosts,
+                    mcp_tools,
+                    ttl_secs,
+                    max_uses,
+                } => {
+                    let agent = match agent {
+                        Some(a) => a,
+                        None => {
+                            let a = ui.prompt_text("Agent / worker ID", Some("worker-1"))?;
+                            if a.is_empty() {
+                                return Err(CliError::usage("Agent ID cannot be empty."));
+                            }
+                            a
                         }
-                        a
-                    }
-                };
-                let secrets = if secrets.is_empty() {
-                    let available = vault.list_secrets().await.map_err(CliError::from_vault_error)?;
-                    let default_sec = available.first().map(|s| s.id.as_str());
-                    let entered = ui.prompt_text(
-                        "Secret IDs to authorize (comma-separated, or *)",
-                        default_sec,
-                    )?;
-                    let list: Vec<String> = entered
-                        .split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    if list.is_empty() {
-                        return Err(CliError::usage("At least one --secret ID is required."));
-                    }
-                    list
-                } else {
-                    secrets
-                };
+                    };
+                    let secrets = if secrets.is_empty() {
+                        let available = vault
+                            .list_secrets()
+                            .await
+                            .map_err(CliError::from_vault_error)?;
+                        let default_sec = available.first().map(|s| s.id.as_str());
+                        let entered = ui.prompt_text(
+                            "Secret IDs to authorize (comma-separated, or *)",
+                            default_sec,
+                        )?;
+                        let list: Vec<String> = entered
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if list.is_empty() {
+                            return Err(CliError::usage("At least one --secret ID is required."));
+                        }
+                        list
+                    } else {
+                        secrets
+                    };
 
-                if ui.dry_run {
-                    ui.info(&format!(
+                    if ui.dry_run {
+                        ui.info(&format!(
                         "{} Would issue lease for agent '{}' covering secrets [{}] (ttl={}s, max_uses={:?}).",
                         ui.cyan("[dry-run]"),
                         agent,
@@ -1726,104 +1799,114 @@ async fn run_cli(
                         ttl_secs,
                         max_uses
                     ));
-                    return Ok(());
-                }
+                        return Ok(());
+                    }
 
-                let lease = vault
-                    .issue_lease(IssueLeaseInput {
-                        agent_id: agent,
-                        secret_ids: secrets,
-                        allowed_hosts: hosts,
-                        allowed_mcp_tools: if mcp_tools.is_empty() {
-                            None
-                        } else {
-                            Some(mcp_tools)
-                        },
-                        ttl_secs,
-                        max_uses,
-                    })
-                    .await
-                    .map_err(CliError::from_vault_error)?;
-
-                if matches!(ui.format, OutputFormat::Json | OutputFormat::Yaml) {
-                    ui.print_structured(&lease)?;
-                } else {
-                    ui.success(&format!("Issued capability lease {}", ui.bold(&lease.lease_id)));
-                    ui.info(&format!("  Agent:   {}", lease.agent_id));
-                    ui.info(&format!("  Secrets: {}", lease.secret_ids.join(", ")));
-                    ui.info(&format!("  Token:   {}", ui.cyan(&lease.lease_token)));
-                    ui.info(&format!(
-                        "  Next:    {}",
-                        ui.cyan(&format!("pellicle proxy --lease-token {}", lease.lease_token))
-                    ));
-                }
-            }
-            LeaseAction::List => {
-                let leases = vault.list_leases().await.map_err(CliError::from_vault_error)?;
-                if matches!(ui.format, OutputFormat::Json | OutputFormat::Yaml) {
-                    ui.print_structured(&leases)?;
-                } else if leases.is_empty() {
-                    ui.info("No capability leases issued yet.");
-                    ui.info(&format!("  Try: {}", ui.cyan("pellicle lease issue")));
-                } else {
-                    let now = now_unix_secs();
-                    let rows: Vec<Vec<String>> = leases
-                        .iter()
-                        .map(|l| {
-                            let status = if l.revoked {
-                                ui.red_err("REVOKED")
-                            } else if now >= l.expires_at {
-                                ui.yellow("EXPIRED")
-                            } else if l.max_uses.map(|m| l.uses >= m).unwrap_or(false) {
-                                ui.yellow("EXHAUSTED")
+                    let lease = vault
+                        .issue_lease(IssueLeaseInput {
+                            agent_id: agent,
+                            secret_ids: secrets,
+                            allowed_hosts: hosts,
+                            allowed_mcp_tools: if mcp_tools.is_empty() {
+                                None
                             } else {
-                                ui.green("ACTIVE")
-                            };
-                            let budget = match l.max_uses {
-                                Some(m) => format!("{}/{}", l.uses, m),
-                                None => format!("{}/∞", l.uses),
-                            };
-                            vec![
-                                ui.bold(&l.lease_id),
-                                l.agent_id.clone(),
-                                l.secret_ids.join(", "),
-                                status,
-                                budget,
-                            ]
+                                Some(mcp_tools)
+                            },
+                            ttl_secs,
+                            max_uses,
                         })
-                        .collect();
-                    ui.print_table(&["LEASE ID", "AGENT", "SECRETS", "STATUS", "USES"], &rows);
+                        .await
+                        .map_err(CliError::from_vault_error)?;
+
+                    if matches!(ui.format, OutputFormat::Json | OutputFormat::Yaml) {
+                        ui.print_structured(&lease)?;
+                    } else {
+                        ui.success(&format!(
+                            "Issued capability lease {}",
+                            ui.bold(&lease.lease_id)
+                        ));
+                        ui.info(&format!("  Agent:   {}", lease.agent_id));
+                        ui.info(&format!("  Secrets: {}", lease.secret_ids.join(", ")));
+                        ui.info(&format!("  Token:   {}", ui.cyan(&lease.lease_token)));
+                        ui.info(&format!(
+                            "  Next:    {}",
+                            ui.cyan(&format!(
+                                "pellicle proxy --lease-token {}",
+                                lease.lease_token
+                            ))
+                        ));
+                    }
                 }
-            }
-            LeaseAction::Revoke { lease_id, reason } => {
-                let confirmed = ui.confirm_destructive(
+                LeaseAction::List => {
+                    let leases = vault
+                        .list_leases()
+                        .await
+                        .map_err(CliError::from_vault_error)?;
+                    if matches!(ui.format, OutputFormat::Json | OutputFormat::Yaml) {
+                        ui.print_structured(&leases)?;
+                    } else if leases.is_empty() {
+                        ui.info("No capability leases issued yet.");
+                        ui.info(&format!("  Try: {}", ui.cyan("pellicle lease issue")));
+                    } else {
+                        let now = now_unix_secs();
+                        let rows: Vec<Vec<String>> = leases
+                            .iter()
+                            .map(|l| {
+                                let status = if l.revoked {
+                                    ui.red_err("REVOKED")
+                                } else if now >= l.expires_at {
+                                    ui.yellow("EXPIRED")
+                                } else if l.max_uses.map(|m| l.uses >= m).unwrap_or(false) {
+                                    ui.yellow("EXHAUSTED")
+                                } else {
+                                    ui.green("ACTIVE")
+                                };
+                                let budget = match l.max_uses {
+                                    Some(m) => format!("{}/{}", l.uses, m),
+                                    None => format!("{}/∞", l.uses),
+                                };
+                                vec![
+                                    ui.bold(&l.lease_id),
+                                    l.agent_id.clone(),
+                                    l.secret_ids.join(", "),
+                                    status,
+                                    budget,
+                                ]
+                            })
+                            .collect();
+                        ui.print_table(&["LEASE ID", "AGENT", "SECRETS", "STATUS", "USES"], &rows);
+                    }
+                }
+                LeaseAction::Revoke { lease_id, reason } => {
+                    let confirmed = ui.confirm_destructive(
                     &format!("revoke capability lease '{lease_id}'"),
                     &[
                         format!("Lease '{lease_id}' will immediately stop authorizing credential swaps"),
                         "Reversible with 'pellicle undo' if revoked by mistake".to_string(),
                     ],
                 )?;
-                if !confirmed {
-                    if !ui.dry_run {
-                        ui.info("Cancelled. Lease remains unchanged.");
+                    if !confirmed {
+                        if !ui.dry_run {
+                            ui.info("Cancelled. Lease remains unchanged.");
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
-                }
-                let lease = vault
-                    .revoke_lease(&lease_id, reason)
-                    .await
-                    .map_err(CliError::from_vault_error)?;
-                if matches!(ui.format, OutputFormat::Json | OutputFormat::Yaml) {
-                    ui.print_structured(&lease)?;
-                } else {
-                    ui.success(&format!(
-                        "Revoked lease {}. (Run {} to restore.)",
-                        ui.bold(&lease.lease_id),
-                        ui.cyan("pellicle undo")
-                    ));
+                    let lease = vault
+                        .revoke_lease(&lease_id, reason)
+                        .await
+                        .map_err(CliError::from_vault_error)?;
+                    if matches!(ui.format, OutputFormat::Json | OutputFormat::Yaml) {
+                        ui.print_structured(&lease)?;
+                    } else {
+                        ui.success(&format!(
+                            "Revoked lease {}. (Run {} to restore.)",
+                            ui.bold(&lease.lease_id),
+                            ui.cyan("pellicle undo")
+                        ));
+                    }
                 }
             }
-        },
+        }
         Commands::Undo => {
             if ui.dry_run {
                 ui.info(&format!(
@@ -1875,10 +1958,7 @@ async fn run_cli(
                         ]
                     })
                     .collect();
-                ui.print_table(
-                    &["TIME", "EVENT", "SECRET", "DESTINATION", "DETAIL"],
-                    &rows,
-                );
+                ui.print_table(&["TIME", "EVENT", "SECRET", "DESTINATION", "DETAIL"], &rows);
             }
         }
         Commands::Proxy {
@@ -1983,9 +2063,7 @@ async fn run_cli(
             let lease_token = resolve_lease_token(lease_token, lease_token_file)?;
             let cmd = command[0].clone();
             let args = command[1..].to_vec();
-            let proxy_env = http_proxy
-                .as_deref()
-                .map(|p| (p, ca_cert_path.as_deref()));
+            let proxy_env = http_proxy.as_deref().map(|p| (p, ca_cert_path.as_deref()));
             tokio::select! {
                 res = run_stdio_mcp_wrapper(
                     vault,
@@ -2172,14 +2250,32 @@ fn show_welcome(ui: &Ui, profile: &str, paths: &EffectivePaths) {
     safe_println("");
     if !initialized {
         safe_println("  Get started:");
-        safe_println(&format!("    {}  Guided interactive setup", ui.cyan("pellicle quickstart")));
-        safe_println(&format!("    {}    Hands-on walkthrough", ui.cyan("pellicle tutorial")));
+        safe_println(&format!(
+            "    {}  Guided interactive setup",
+            ui.cyan("pellicle quickstart")
+        ));
+        safe_println(&format!(
+            "    {}    Hands-on walkthrough",
+            ui.cyan("pellicle tutorial")
+        ));
     } else {
         safe_println("  Common commands:");
-        safe_println(&format!("    {}       Add a host-pinned secret", ui.cyan("pellicle secret add")));
-        safe_println(&format!("    {}              Export fake placeholder .env", ui.cyan("pellicle env")));
-        safe_println(&format!("    {}      Issue a revocable lease", ui.cyan("pellicle lease issue")));
-        safe_println(&format!("    {}            Start local MITM proxy", ui.cyan("pellicle proxy")));
+        safe_println(&format!(
+            "    {}       Add a host-pinned secret",
+            ui.cyan("pellicle secret add")
+        ));
+        safe_println(&format!(
+            "    {}              Export fake placeholder .env",
+            ui.cyan("pellicle env")
+        ));
+        safe_println(&format!(
+            "    {}      Issue a revocable lease",
+            ui.cyan("pellicle lease issue")
+        ));
+        safe_println(&format!(
+            "    {}            Start local MITM proxy",
+            ui.cyan("pellicle proxy")
+        ));
     }
     safe_println(&format!(
         "\n  Run {} for all commands and options.\n",
@@ -2215,7 +2311,11 @@ fn run_init(
         let ok = ui.confirm_destructive(
             "regenerate the local MITM Root CA",
             &[
-                format!("Existing {} and {} will be overwritten", ca_cert.display(), ca_key.display()),
+                format!(
+                    "Existing {} and {} will be overwritten",
+                    ca_cert.display(),
+                    ca_key.display()
+                ),
                 "Agents using the old ca.crt must receive the new public cert".to_string(),
             ],
         )?;
@@ -2226,23 +2326,51 @@ fn run_init(
     }
 
     let sp = ui.spinner("Initializing encrypted vault and Root CA...");
-    let key = load_or_create_master_key(&cli.master_key, &paths.key_file, true, Some(&paths.vault))?;
-    let _vault = LocalVault::open_or_create(&paths.vault, key).map_err(CliError::from_vault_error)?;
+    let key =
+        load_or_create_master_key(&cli.master_key, &paths.key_file, true, Some(&paths.vault))?;
+    let _vault =
+        LocalVault::open_or_create(&paths.vault, key).map_err(CliError::from_vault_error)?;
     ensure_private_dir(ca_dir)
         .map_err(|e| CliError::runtime(format!("Failed creating CA directory: {e}")))?;
 
+    let mut ca_fingerprint: Option<String> = None;
     if force || !ca_pair_complete {
         let ca = CertificateAuthority::generate()
             .map_err(|e| CliError::runtime(format!("Failed generating Root CA: {e}")))?;
-        pellicle_core::write_file_atomic(&ca_cert, ca.cert_pem().as_bytes(), 0o644)
-            .map_err(|e| CliError::runtime(format!("Failed writing CA cert: {e}")))?;
-        write_private_file(&ca_key, ca.key_pem().as_bytes())
-            .map_err(|e| CliError::runtime(format!("Failed writing CA key: {e}")))?;
+        ca_fingerprint = Some(ca.fingerprint());
+        if !ca_cert.exists() && !ca_key.exists() {
+            // Fresh pair: O_EXCL creation so a planted file or
+            // symlink at either path is never overwritten.
+            write_file_exclusive(&ca_cert, ca.cert_pem().as_bytes(), 0o644)
+                .map_err(|e| CliError::runtime(format!("Failed writing CA cert: {e}")))?;
+            write_private_file_exclusive(&ca_key, ca.key_pem().as_bytes())
+                .map_err(|e| CliError::runtime(format!("Failed writing CA key: {e}")))?;
+        } else {
+            write_state_file_atomic(&ca_cert, ca.cert_pem().as_bytes(), 0o644)
+                .map_err(|e| CliError::runtime(format!("Failed writing CA cert: {e}")))?;
+            write_private_file(&ca_key, ca.key_pem().as_bytes())
+                .map_err(|e| CliError::runtime(format!("Failed writing CA key: {e}")))?;
+        }
+    } else if let Ok(pem) = fs::read_to_string(&ca_cert) {
+        ca_fingerprint = cert_fingerprint_pem(&pem);
     }
     sp.finish();
 
-    ui.success(&format!("Vault ready at {}", ui.cyan(&paths.vault.display().to_string())));
-    ui.success(&format!("Public Root CA ready at {}", ui.cyan(&ca_cert.display().to_string())));
+    ui.success(&format!(
+        "Vault ready at {}",
+        ui.cyan(&paths.vault.display().to_string())
+    ));
+    ui.success(&format!(
+        "Public Root CA ready at {}",
+        ui.cyan(&ca_cert.display().to_string())
+    ));
+    if let Some(fingerprint) = ca_fingerprint {
+        ui.info(&format!(
+            "  CA SHA-256 fingerprint: {}",
+            ui.cyan(&fingerprint)
+        ));
+        ui.info("  Compare this fingerprint out of band before trusting the CA anywhere.");
+    }
     ui.info(&format!(
         "  Next: add your first secret with {}",
         ui.cyan("pellicle secret add")
@@ -2259,7 +2387,10 @@ async fn run_quickstart(
         return Err(CliError::usage("quickstart is an interactive setup wizard.")
             .with_hint("Use 'pellicle init', 'pellicle secret add', and 'pellicle lease issue' in scripts."));
     }
-    safe_println(&format!("\n{}: guided setup\n", ui.bold("Welcome to Pellicle")));
+    safe_println(&format!(
+        "\n{}: guided setup\n",
+        ui.bold("Welcome to Pellicle")
+    ));
 
     let choice = ui.prompt_select(
         "Which profile would you like to configure?",
@@ -2284,8 +2415,12 @@ async fn run_quickstart(
             },
         ),
         2 => {
-            let url = ui.prompt_text("Remote pellicle-vaultd URL", Some("https://127.0.0.1:8900"))?;
-            let ca = ui.prompt_text("Optional vaultd CA PEM path (leave blank if system-trusted)", Some(""))?;
+            let url =
+                ui.prompt_text("Remote pellicle-vaultd URL", Some("https://127.0.0.1:8900"))?;
+            let ca = ui.prompt_text(
+                "Optional vaultd CA PEM path (leave blank if system-trusted)",
+                Some(""),
+            )?;
             (
                 "isolated".to_string(),
                 ProfileConfig {
@@ -2322,7 +2457,8 @@ async fn run_quickstart(
     }
 
     cfg.active_profile = profile_name.clone();
-    cfg.profiles.insert(profile_name.clone(), profile_cfg.clone());
+    cfg.profiles
+        .insert(profile_name.clone(), profile_cfg.clone());
     save_config(cfg_path, cfg)
         .map_err(|e| CliError::runtime(format!("Failed saving config: {e}")))?;
     ui.success(&format!(
@@ -2332,10 +2468,21 @@ async fn run_quickstart(
     ));
 
     if profile_cfg.remote_vault.is_none() {
-        let vault_path = PathBuf::from(profile_cfg.vault.take().unwrap_or_else(|| ".pellicle/vault.enc".into()));
-        let key_path = PathBuf::from(profile_cfg.key_file.take().unwrap_or_else(|| ".pellicle/master.key".into()));
+        let vault_path = PathBuf::from(
+            profile_cfg
+                .vault
+                .take()
+                .unwrap_or_else(|| ".pellicle/vault.enc".into()),
+        );
+        let key_path = PathBuf::from(
+            profile_cfg
+                .key_file
+                .take()
+                .unwrap_or_else(|| ".pellicle/master.key".into()),
+        );
         let key = load_or_create_master_key(&None, &key_path, true, Some(&vault_path))?;
-        let vault = LocalVault::open_or_create(&vault_path, key).map_err(CliError::from_vault_error)?;
+        let vault =
+            LocalVault::open_or_create(&vault_path, key).map_err(CliError::from_vault_error)?;
 
         let ca_dir = PathBuf::from(".pellicle");
         ensure_private_dir(&ca_dir)
@@ -2356,15 +2503,32 @@ async fn run_quickstart(
                 return Ok(());
             }
         }
+        let mut ca_fingerprint: Option<String> = None;
         if !ca_crt.exists() || !ca_key.exists() {
             let ca = CertificateAuthority::generate()
                 .map_err(|e| CliError::runtime(format!("Generate CA failed: {e}")))?;
-            pellicle_core::write_file_atomic(&ca_crt, ca.cert_pem().as_bytes(), 0o644)
-                .map_err(|e| CliError::runtime(format!("Write ca.crt failed: {e}")))?;
-            write_private_file(&ca_key, ca.key_pem().as_bytes())
-                .map_err(|e| CliError::runtime(format!("Write ca.key failed: {e}")))?;
+            ca_fingerprint = Some(ca.fingerprint());
+            if !ca_crt.exists() && !ca_key.exists() {
+                write_file_exclusive(&ca_crt, ca.cert_pem().as_bytes(), 0o644)
+                    .map_err(|e| CliError::runtime(format!("Write ca.crt failed: {e}")))?;
+                write_private_file_exclusive(&ca_key, ca.key_pem().as_bytes())
+                    .map_err(|e| CliError::runtime(format!("Write ca.key failed: {e}")))?;
+            } else {
+                write_state_file_atomic(&ca_crt, ca.cert_pem().as_bytes(), 0o644)
+                    .map_err(|e| CliError::runtime(format!("Write ca.crt failed: {e}")))?;
+                write_private_file(&ca_key, ca.key_pem().as_bytes())
+                    .map_err(|e| CliError::runtime(format!("Write ca.key failed: {e}")))?;
+            }
+        } else if let Ok(pem) = fs::read_to_string(&ca_crt) {
+            ca_fingerprint = cert_fingerprint_pem(&pem);
         }
         ui.success("Vault and local Root CA ready.");
+        if let Some(fingerprint) = ca_fingerprint {
+            ui.info(&format!(
+                "  CA SHA-256 fingerprint: {}",
+                ui.cyan(&fingerprint)
+            ));
+        }
 
         let add_now = ui.prompt_text("Register a first secret now? [y/N]", Some("n"))?;
         if matches!(add_now.to_ascii_lowercase().as_str(), "y" | "yes") {
@@ -2404,7 +2568,7 @@ async fn run_quickstart(
             for (k, v) in env_map {
                 env_txt.push_str(&format!("{k}={v}\n"));
             }
-            fs::write(".env.agent", env_txt)
+            write_state_file_atomic(Path::new(".env.agent"), env_txt.as_bytes(), 0o600)
                 .map_err(|e| CliError::runtime(format!("Write .env.agent failed: {e}")))?;
 
             ui.success(&format!(
@@ -2413,7 +2577,10 @@ async fn run_quickstart(
             ));
             ui.info(&format!(
                 "  Start proxy with: {}",
-                ui.cyan(&format!("pellicle proxy --lease-token {}", lease.lease_token))
+                ui.cyan(&format!(
+                    "pellicle proxy --lease-token {}",
+                    lease.lease_token
+                ))
             ));
         }
     }
@@ -2454,9 +2621,15 @@ async fn run_tutorial(ui: &Ui) -> Result<(), CliError> {
         .await
         .map_err(CliError::from_vault_error)?;
 
-    ui.info(&format!("  1. Your agent's .env sees ONLY: OPENAI_API_KEY={}", ui.cyan(&meta.placeholder)));
+    ui.info(&format!(
+        "  1. Your agent's .env sees ONLY: OPENAI_API_KEY={}",
+        ui.cyan(&meta.placeholder)
+    ));
     if ui.is_tty_in() {
-        let _ = ui.prompt_text("Press Enter to simulate a valid request to api.openai.com", Some(""));
+        let _ = ui.prompt_text(
+            "Press Enter to simulate a valid request to api.openai.com",
+            Some(""),
+        );
     }
 
     let ok_dec = vault
@@ -2479,7 +2652,10 @@ async fn run_tutorial(ui: &Ui) -> Result<(), CliError> {
     ));
 
     if ui.is_tty_in() {
-        let _ = ui.prompt_text("Press Enter to simulate prompt-injected exfil to evil.attacker.com", Some(""));
+        let _ = ui.prompt_text(
+            "Press Enter to simulate prompt-injected exfil to evil.attacker.com",
+            Some(""),
+        );
     }
     let exfil_dec = vault
         .resolve_and_authorize(ResolveRequest {
@@ -2550,7 +2726,12 @@ async fn run_doctor(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let perm_check = |name: &str, path: &Path, forbidden: u32, want: &str, checks: &mut Vec<serde_json::Value>, ok_all: &mut bool| {
+        let perm_check = |name: &str,
+                          path: &Path,
+                          forbidden: u32,
+                          want: &str,
+                          checks: &mut Vec<serde_json::Value>,
+                          ok_all: &mut bool| {
             match fs::metadata(path) {
                 Ok(meta) => {
                     let mode = meta.permissions().mode() & 0o777;
@@ -2587,18 +2768,60 @@ async fn run_doctor(
             }
         }
         for dir in &dirs {
-            perm_check("state_dir_permissions", dir, 0o077, "700", &mut checks, &mut ok_all);
+            perm_check(
+                "state_dir_permissions",
+                dir,
+                0o077,
+                "700",
+                &mut checks,
+                &mut ok_all,
+            );
         }
         if paths.remote_vault.is_none() {
-            perm_check("vault_permissions", &paths.vault, 0o077, "600", &mut checks, &mut ok_all);
+            perm_check(
+                "vault_permissions",
+                &paths.vault,
+                0o077,
+                "600",
+                &mut checks,
+                &mut ok_all,
+            );
             if cli.master_key.is_none() {
-                perm_check("master_key_permissions", &paths.key_file, 0o077, "600", &mut checks, &mut ok_all);
+                perm_check(
+                    "master_key_permissions",
+                    &paths.key_file,
+                    0o077,
+                    "600",
+                    &mut checks,
+                    &mut ok_all,
+                );
             }
         }
-        perm_check("ca_key_permissions", &ca_key, 0o077, "600", &mut checks, &mut ok_all);
-        perm_check("ca_cert_permissions", &ca_cert, 0o022, "644", &mut checks, &mut ok_all);
+        perm_check(
+            "ca_key_permissions",
+            &ca_key,
+            0o077,
+            "600",
+            &mut checks,
+            &mut ok_all,
+        );
+        perm_check(
+            "ca_cert_permissions",
+            &ca_cert,
+            0o022,
+            "644",
+            &mut checks,
+            &mut ok_all,
+        );
         if cfg_path.exists() {
-            perm_check("config_permissions", cfg_path, 0o077, "600", &mut checks, &mut ok_all);
+            perm_check(
+                "config_permissions",
+                cfg_path,
+                0o077,
+                "600",
+                &mut checks,
+                &mut ok_all,
+            );
         }
         if paths.remote_vault.is_none()
             && cli.master_key.is_none()
@@ -2644,7 +2867,9 @@ async fn run_doctor(
                 }
                 Err(e) => {
                     ok_all = false;
-                    checks.push(json!({"check": "vault_decryption", "status": "fail", "detail": e.message}));
+                    checks.push(
+                        json!({"check": "vault_decryption", "status": "fail", "detail": e.message}),
+                    );
                 }
             }
         } else {
@@ -2657,6 +2882,15 @@ async fn run_doctor(
         }
     }
 
+    if let Ok(pem) = fs::read_to_string(&ca_cert) {
+        if let Some(fingerprint) = cert_fingerprint_pem(&pem) {
+            checks.push(json!({
+                "check": "ca_fingerprint_sha256",
+                "status": "ok",
+                "detail": fingerprint
+            }));
+        }
+    }
     let ca_ok = ca_cert.exists() && ca_key.exists();
     if ca_ok {
         match load_ca(&ca_cert, &ca_key) {
@@ -2699,7 +2933,10 @@ async fn run_doctor(
             .collect();
         ui.print_table(&["CHECK", "STATUS", "DETAIL"], &rows);
         if !ok_all {
-            ui.info(&format!("\n  Fix missing setup with: {}", ui.cyan("pellicle quickstart")));
+            ui.info(&format!(
+                "\n  Fix missing setup with: {}",
+                ui.cyan("pellicle quickstart")
+            ));
         }
     }
     Ok(())
@@ -2741,7 +2978,11 @@ fn handle_profile(
             }
         }
         ProfileAction::Show => {
-            let prof = cfg.profiles.get(active_profile).cloned().unwrap_or_default();
+            let prof = cfg
+                .profiles
+                .get(active_profile)
+                .cloned()
+                .unwrap_or_default();
             ui.print_structured(&json!({
                 "active_profile": active_profile,
                 "config_file": cfg_path.display().to_string(),
@@ -2751,10 +2992,15 @@ fn handle_profile(
         ProfileAction::Use { name } => {
             if !cfg.profiles.contains_key(&name) {
                 return Err(CliError::usage(format!("Profile '{name}' does not exist."))
-                    .with_hint("Run 'pellicle profile list' or create it with 'pellicle profile create'."));
+                    .with_hint(
+                        "Run 'pellicle profile list' or create it with 'pellicle profile create'.",
+                    ));
             }
             if ui.dry_run {
-                ui.info(&format!("{} Would switch active profile to '{name}'.", ui.cyan("[dry-run]")));
+                ui.info(&format!(
+                    "{} Would switch active profile to '{name}'.",
+                    ui.cyan("[dry-run]")
+                ));
                 return Ok(());
             }
             cfg.active_profile = name.clone();
@@ -2770,7 +3016,10 @@ fn handle_profile(
             profile_listen,
         } => {
             if ui.dry_run {
-                ui.info(&format!("{} Would create profile '{name}'.", ui.cyan("[dry-run]")));
+                ui.info(&format!(
+                    "{} Would create profile '{name}'.",
+                    ui.cyan("[dry-run]")
+                ));
                 return Ok(());
             }
             cfg.profiles.insert(

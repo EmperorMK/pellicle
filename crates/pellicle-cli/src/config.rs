@@ -71,9 +71,7 @@ impl ProfileConfig {
         }
     }
 
-    pub fn lease_failure_mode(
-        &self,
-    ) -> Result<Option<pellicle_core::LeaseFailureMode>, String> {
+    pub fn lease_failure_mode(&self) -> Result<Option<pellicle_core::LeaseFailureMode>, String> {
         match self.lease_failure_mode.as_deref() {
             None => Ok(None),
             Some("fail_closed") => Ok(Some(pellicle_core::LeaseFailureMode::FailClosed)),
@@ -271,11 +269,11 @@ pub fn load_config(path: &Path) -> Result<(PellicleConfig, Vec<String>), String>
     }
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("could not read config {}: {e}", path.display()))?;
-    let doc: toml::Value = toml::from_str(&raw)
-        .map_err(|e| format!("malformed config {}: {e}", path.display()))?;
+    let doc: toml::Value =
+        toml::from_str(&raw).map_err(|e| format!("malformed config {}: {e}", path.display()))?;
     let warnings = unknown_field_warnings(&doc);
-    let cfg: PellicleConfig = toml::from_str(&raw)
-        .map_err(|e| format!("malformed config {}: {e}", path.display()))?;
+    let cfg: PellicleConfig =
+        toml::from_str(&raw).map_err(|e| format!("malformed config {}: {e}", path.display()))?;
     for (name, profile) in &cfg.profiles {
         profile
             .exfil_mode()
@@ -294,7 +292,7 @@ pub fn save_config(path: &Path, cfg: &PellicleConfig) -> std::io::Result<()> {
         }
     }
     let raw = toml::to_string_pretty(cfg).map_err(|e| std::io::Error::other(e.to_string()))?;
-    pellicle_core::write_file_atomic(path, raw.as_bytes(), 0o600)
+    pellicle_core::write_state_file_atomic(path, raw.as_bytes(), 0o600)
 }
 
 /// Expands a user-defined alias if the first non-flag command token matches `cfg.aliases`.

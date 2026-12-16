@@ -1,10 +1,11 @@
 use crate::crypto::{seal_bytes, unseal_bytes};
 use async_trait::async_trait;
 use pellicle_core::{
-    ensure_private_parent, generate_id, generate_lease_token, generate_placeholder, now_unix_secs,
-    AuditEvent, AuditEventKind, AuthorizedSwap, CapabilityLease, DenialReason, DeniedPlaceholder,
-    IssueLeaseInput, LeaseDenialReason, RegisterSecretInput, ResolveDecision, ResolveRequest,
-    SecretMetadata, SecretRecord, TargetContext, UndoResult, VaultBackend, VaultError,
+    ensure_private_parent, fsync_dir, generate_id, generate_lease_token, generate_placeholder,
+    now_unix_secs, AuditEvent, AuditEventKind, AuthorizedSwap, CapabilityLease, DenialReason,
+    DeniedPlaceholder, IssueLeaseInput, LeaseDenialReason, RegisterSecretInput, ResolveDecision,
+    ResolveRequest, SecretMetadata, SecretRecord, TargetContext, UndoResult, VaultBackend,
+    VaultError,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -85,12 +86,20 @@ fn open_lock_file(vault_path: &Path) -> Result<File, VaultError> {
     ensure_private_parent(vault_path)
         .map_err(|e| VaultError::Storage(format!("create vault dir failed: {e}")))?;
     let lock_path = lock_path_for(vault_path);
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_symlink() {
+            return Err(VaultError::Storage(format!(
+                "refusing vault lock through symlink {}",
+                lock_path.display()
+            )));
+        }
+    }
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     opts.open(&lock_path).map_err(|e| {
         VaultError::Storage(format!(
@@ -161,6 +170,18 @@ async fn acquire_file_lock(vault_path: &Path) -> Result<FileLockGuard, VaultErro
     }
 }
 
+fn refuse_vault_symlink(path: &Path) -> Result<(), VaultError> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(VaultError::Storage(format!(
+                "refusing vault through symlink {}: state files must not be symlinks",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn decode_state(key: &[u8; 32], sealed: &[u8]) -> Result<VaultState, VaultError> {
     let plaintext = unseal_bytes(key, sealed)?;
     serde_json::from_slice::<VaultState>(&plaintext)
@@ -185,6 +206,7 @@ impl LocalVault {
         let path = path.as_ref().to_path_buf();
         ensure_private_parent(&path)
             .map_err(|e| VaultError::Storage(format!("create vault dir failed: {e}")))?;
+        refuse_vault_symlink(&path)?;
         // Serialize creation and first load against other processes.
         let _lock = acquire_file_lock_blocking(&path)?;
         let (state, sealed) = if path.exists() {
@@ -222,6 +244,7 @@ impl LocalVault {
         master_key: Zeroizing<[u8; 32]>,
     ) -> Result<Self, VaultError> {
         let path = path.as_ref().to_path_buf();
+        refuse_vault_symlink(&path)?;
         let sealed = fs::read(&path).map_err(|e| {
             VaultError::Storage(format!("failed reading vault {}: {e}", path.display()))
         })?;
@@ -316,6 +339,7 @@ fn persist_state(path: &Path, key: &[u8; 32], state: &VaultState) -> Result<Vec<
             .map_err(|e| VaultError::Storage(format!("serialize vault failed: {e}")))?,
     );
     let sealed = seal_bytes(key, &raw)?;
+    refuse_vault_symlink(path)?;
     ensure_private_parent(path)
         .map_err(|e| VaultError::Storage(format!("create vault dir failed: {e}")))?;
 
@@ -342,7 +366,7 @@ fn persist_state(path: &Path, key: &[u8; 32], state: &VaultState) -> Result<Vec<
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = match opts.open(&tmp) {
             Ok(f) => f,
@@ -365,12 +389,8 @@ fn persist_state(path: &Path, key: &[u8; 32], state: &VaultState) -> Result<Vec<
             return Err(VaultError::Storage(format!("rename vault failed: {e}")));
         }
         // Fsync the directory so the rename itself is durable.
-        #[cfg(unix)]
-        {
-            if let Ok(dir_file) = File::open(dir) {
-                let _ = dir_file.sync_all();
-            }
-        }
+        fsync_dir(dir)
+            .map_err(|e| VaultError::Storage(format!("fsync vault directory failed: {e}")))?;
         return Ok(sealed);
     }
     Err(VaultError::Storage(format!(

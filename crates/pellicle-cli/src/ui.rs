@@ -76,7 +76,11 @@ impl Ui {
     }
 
     fn style(&self, code: &str, text: &str, is_err: bool) -> String {
-        let enabled = if is_err { self.color_err } else { self.color_out };
+        let enabled = if is_err {
+            self.color_err
+        } else {
+            self.color_out
+        };
         if enabled {
             format!("\x1b[{code}m{text}\x1b[0m")
         } else {
@@ -233,12 +237,20 @@ impl Ui {
             return if let Some(d) = default {
                 Ok(d.to_string())
             } else {
-                Err(CliError::usage(format!("missing required value for '{label}'"))
-                    .with_hint("Pass the corresponding flag explicitly or remove --non-interactive."))
+                Err(
+                    CliError::usage(format!("missing required value for '{label}'")).with_hint(
+                        "Pass the corresponding flag explicitly or remove --non-interactive.",
+                    ),
+                )
             };
         }
         if let Some(d) = default {
-            eprint!("{} {} {}: ", self.cyan("?"), label, self.dim(&format!("[{d}]")));
+            eprint!(
+                "{} {} {}: ",
+                self.cyan("?"),
+                label,
+                self.dim(&format!("[{d}]"))
+            );
         } else {
             eprint!("{} {}: ", self.cyan("?"), label);
         }
@@ -260,8 +272,9 @@ impl Ui {
     pub fn prompt_secret(&self, label: &str) -> Result<String, CliError> {
         if self.non_interactive {
             return Err(
-                CliError::usage(format!("missing secret value for '{label}'"))
-                    .with_hint("Pass --secret <value> or pipe via --secret-stdin in non-interactive mode."),
+                CliError::usage(format!("missing secret value for '{label}'")).with_hint(
+                    "Pass --secret <value> or pipe via --secret-stdin in non-interactive mode.",
+                ),
             );
         }
         if io::stdin().is_terminal() {
@@ -347,7 +360,11 @@ impl Ui {
             ))
             .with_hint("Re-run with --yes (-y) to confirm in non-interactive mode, or --dry-run to preview."));
         }
-        eprintln!("\n{} About to {}:", self.style("33;1", "!", true), action_summary);
+        eprintln!(
+            "\n{} About to {}:",
+            self.style("33;1", "!", true),
+            action_summary
+        );
         for line in impact_lines {
             eprintln!("  • {line}");
         }

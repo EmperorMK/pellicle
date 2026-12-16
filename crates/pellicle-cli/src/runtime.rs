@@ -6,11 +6,12 @@
 //! after the privilege drop, runs as the invoking user.
 use crate::ui::{CliError, Ui};
 use pellicle_core::{
-    sanitize_child_env, ExfilMode, IssueLeaseInput, LeaseFailureMode, VaultBackend,
+    sanitize_child_env, write_file_atomic, write_state_file_atomic, ExfilMode, IssueLeaseInput,
+    LeaseFailureMode, VaultBackend,
 };
-use pellicle_proxy::{start_mitm_proxy, ProxyConfig};
 #[cfg(target_os = "linux")]
 use pellicle_proxy::start_transparent_proxy;
+use pellicle_proxy::{start_mitm_proxy, ProxyConfig};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -65,8 +66,8 @@ fn apply_sanitized_env(cmd: &mut tokio::process::Command, pass_env: &[String], u
 /// failure. The child must be spawned in its own process group.
 async fn wait_child_or_signal(child: &mut tokio::process::Child) -> Result<i32, String> {
     #[cfg(unix)]
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .ok();
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     #[cfg(unix)]
     let sigterm_fut = async {
         match sigterm.as_mut() {
@@ -143,13 +144,8 @@ pub fn build_ca_bundle(ca_cert: &Path) -> Result<PathBuf, CliError> {
     bundle.push_str(ca_pem.trim());
     bundle.push('\n');
     let out = ca_cert.with_file_name("ca-bundle.crt");
-    fs::write(&out, bundle)
+    write_state_file_atomic(&out, bundle.as_bytes(), 0o644)
         .map_err(|e| CliError::runtime(format!("Failed writing {}: {e}", out.display())))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&out, fs::Permissions::from_mode(0o644));
-    }
     Ok(out)
 }
 
@@ -189,14 +185,27 @@ fn append_ca_to_store(path: &Path, ca_pem: &str) -> Result<(), String> {
     }
     next.push_str(ca_pem.trim());
     next.push('\n');
-    fs::write(path, next).map_err(|e| e.to_string())
+    // External trust store owned by the operator: atomic replace
+    // preserving its mode, fsynced, never a torn half-append.
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o644)
+    };
+    #[cfg(not(unix))]
+    let mode = 0o644;
+    write_file_atomic(path, next.as_bytes(), mode).map_err(|e| e.to_string())
 }
 
 pub fn run_trust(ca_cert: &Path, install: bool, ui: &Ui) -> Result<(), CliError> {
     if !ca_cert.exists() {
-        return Err(CliError::not_initialized("MITM Root CA certificate not found.")
-            .with_location(ca_cert.display().to_string())
-            .with_hint("Run 'pellicle init' to generate a local Root CA."));
+        return Err(
+            CliError::not_initialized("MITM Root CA certificate not found.")
+                .with_location(ca_cert.display().to_string())
+                .with_hint("Run 'pellicle init' to generate a local Root CA."),
+        );
     }
     let ca_pem = fs::read_to_string(ca_cert)
         .map_err(|e| CliError::runtime(format!("Failed reading CA cert: {e}")))?;
@@ -286,7 +295,7 @@ pub fn run_trust(ca_cert: &Path, install: bool, ui: &Ui) -> Result<(), CliError>
     for var in CA_TRUST_ENV_VARS {
         snippet.push_str(&format!("export {var}=\"{}\"\n", bundle.display()));
     }
-    fs::write(&env_path, snippet)
+    write_state_file_atomic(&env_path, snippet.as_bytes(), 0o644)
         .map_err(|e| CliError::runtime(format!("Failed writing {}: {e}", env_path.display())))?;
     ui.success(&format!(
         "Wrote env snippet {}.",
@@ -444,7 +453,10 @@ pub async fn run_with_pellicle(
         }
         Err(e) => {
             let _ = vault
-                .revoke_lease(&lease.lease_id, Some("pellicle run wait failed".to_string()))
+                .revoke_lease(
+                    &lease.lease_id,
+                    Some("pellicle run wait failed".to_string()),
+                )
                 .await;
             proxy_task.abort();
             return Err(CliError::runtime(format!("Failed waiting for child: {e}")));
@@ -569,7 +581,16 @@ fn cleanup_sandbox(
 ) {
     sh_ignore(
         "iptables",
-        &["-t", "nat", "-D", "POSTROUTING", "-s", masquerade_source, "-j", "MASQUERADE"],
+        &[
+            "-t",
+            "nat",
+            "-D",
+            "POSTROUTING",
+            "-s",
+            masquerade_source,
+            "-j",
+            "MASQUERADE",
+        ],
     );
     let _ = fs::write(fwd_path, fwd_prev);
     if keep {
@@ -625,8 +646,9 @@ async fn run_sandbox_linux(
         .with_hint("Re-run with sudo, or use 'pellicle run' for env-only interception."));
     }
     if opts.command.is_empty() {
-        return Err(CliError::usage("No command given.")
-            .with_hint("Usage: pellicle sandbox -- <cmd...>"));
+        return Err(
+            CliError::usage("No command given.").with_hint("Usage: pellicle sandbox -- <cmd...>")
+        );
     }
     let secret_ids = if opts.secrets.is_empty() {
         vault
@@ -696,15 +718,30 @@ async fn run_sandbox_linux(
         sh("ip", &["netns", "add", &ns])?;
         sh(
             "ip",
-            &["link", "add", &host_veth, "type", "veth", "peer", "name", &peer_veth],
+            &[
+                "link", "add", &host_veth, "type", "veth", "peer", "name", &peer_veth,
+            ],
         )?;
         sh("ip", &["link", "set", &peer_veth, "netns", &ns])?;
         sh("ip", &["addr", "add", &host_cidr, "dev", &host_veth])?;
         sh("ip", &["link", "set", &host_veth, "up"])?;
-        sh("ip", &["netns", "exec", &ns, "ip", "link", "set", "lo", "up"])?;
         sh(
             "ip",
-            &["netns", "exec", &ns, "ip", "addr", "add", &child_cidr, "dev", &peer_veth],
+            &["netns", "exec", &ns, "ip", "link", "set", "lo", "up"],
+        )?;
+        sh(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                &ns,
+                "ip",
+                "addr",
+                "add",
+                &child_cidr,
+                "dev",
+                &peer_veth,
+            ],
         )?;
         sh(
             "ip",
@@ -712,18 +749,30 @@ async fn run_sandbox_linux(
         )?;
         sh(
             "ip",
-            &["netns", "exec", &ns, "ip", "route", "add", "default", "via", &host_ip],
+            &[
+                "netns", "exec", &ns, "ip", "route", "add", "default", "via", &host_ip,
+            ],
         )?;
         let ns_dir = PathBuf::from("/etc/netns").join(&ns);
-        fs::create_dir_all(&ns_dir)
-            .map_err(|e| CliError::runtime(format!("Could not create {}: {e}", ns_dir.display())))?;
+        fs::create_dir_all(&ns_dir).map_err(|e| {
+            CliError::runtime(format!("Could not create {}: {e}", ns_dir.display()))
+        })?;
         fs::write(ns_dir.join("resolv.conf"), format!("nameserver {dns}\n"))
             .map_err(|e| CliError::runtime(format!("Could not write resolv.conf for {ns}: {e}")))?;
         fs::write(fwd_path, "1")
             .map_err(|e| CliError::runtime(format!("Could not enable ip_forward: {e}")))?;
         sh(
             "iptables",
-            &["-t", "nat", "-A", "POSTROUTING", "-s", &child_net, "-j", "MASQUERADE"],
+            &[
+                "-t",
+                "nat",
+                "-A",
+                "POSTROUTING",
+                "-s",
+                &child_net,
+                "-j",
+                "MASQUERADE",
+            ],
         )?;
         let port = proxy_port.to_string();
         sh(
@@ -736,8 +785,20 @@ async fn run_sandbox_linux(
         sh(
             "ip",
             &[
-                "netns", "exec", &ns, "iptables", "-t", "nat", "-A", "OUTPUT", "-p", "tcp", "-j",
-                "DNAT", "--to-destination", &proxy_addr,
+                "netns",
+                "exec",
+                &ns,
+                "iptables",
+                "-t",
+                "nat",
+                "-A",
+                "OUTPUT",
+                "-p",
+                "tcp",
+                "-j",
+                "DNAT",
+                "--to-destination",
+                &proxy_addr,
             ],
         )?;
         Ok(())
@@ -755,7 +816,10 @@ async fn run_sandbox_linux(
         Err(e) => {
             cleanup_sandbox(&ns, &host_veth, &child_net, fwd_path, &fwd_prev, opts.keep);
             let _ = vault
-                .revoke_lease(&lease.lease_id, Some("sandbox proxy bind failed".to_string()))
+                .revoke_lease(
+                    &lease.lease_id,
+                    Some("sandbox proxy bind failed".to_string()),
+                )
                 .await;
             return Err(CliError::network(format!(
                 "Could not bind transparent proxy on {proxy_addr}: {e}"
@@ -872,9 +936,11 @@ async fn run_sandbox_linux(
     proxy_task.abort();
     cleanup_sandbox(&ns, &host_veth, &child_net, fwd_path, &fwd_prev, opts.keep);
     let _ = vault
-        .revoke_lease(&lease.lease_id, Some("pellicle sandbox finished".to_string()))
+        .revoke_lease(
+            &lease.lease_id,
+            Some("pellicle sandbox finished".to_string()),
+        )
         .await;
     ui.info(&format!("Revoked lease {}.", lease.lease_id));
     std::process::exit(exit_code);
 }
-

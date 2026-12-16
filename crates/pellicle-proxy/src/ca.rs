@@ -2,19 +2,24 @@ use anyhow::{Context, Result};
 use lru::LruCache;
 use pellicle_core::tls::install_pq_provider;
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose,
+    BasicConstraints, CertificateParams, CidrSubnet, DistinguishedName, DnType,
+    ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    NameConstraints,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::BufReader;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use time::{Duration as TimeDuration, OffsetDateTime};
+use zeroize::Zeroizing;
 
 pub struct CertificateAuthority {
     ca_cert_pem: String,
-    ca_key_pem: String,
+    ca_key_pem: Zeroizing<String>,
     issuer: Issuer<'static, KeyPair>,
     ca_der: CertificateDer<'static>,
     leaf_cache: Mutex<LruCache<String, Arc<rustls::ServerConfig>>>,
@@ -35,12 +40,39 @@ impl CertificateAuthority {
     pub fn generate() -> Result<Self> {
         install_pq_provider();
         let mut params = CertificateParams::default();
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        params.key_usages = vec![
-            KeyUsagePurpose::KeyCertSign,
-            KeyUsagePurpose::CrlSign,
-            KeyUsagePurpose::DigitalSignature,
-        ];
+        // Path length zero: this root may only sign end-entity leaf
+        // certificates, never another CA. Validity is explicit
+        // (five years, backdated an hour for clock skew) instead of
+        // rcgen's effectively unbounded default.
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        let now = OffsetDateTime::now_utc();
+        params.not_before = now - TimeDuration::hours(1);
+        params.not_after = now + TimeDuration::days(5 * 365);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        // Extended key usage restricts the whole chain to TLS server
+        // authentication: a leaked CA key cannot mint code-signing,
+        // email, or client certificates that verifiers accept.
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        // Name constraints permit exactly the name types a MITM leaf
+        // needs (any DNS name, any IP) and exclude every other name
+        // type (email, URI, directory name). Narrowing to specific
+        // pinned hosts is not feasible at CA creation time, because
+        // pins are registered afterwards and change over the CA's
+        // life; pathlen, EKU, and validity carry the constraint.
+        params.name_constraints = Some(NameConstraints {
+            permitted_subtrees: vec![
+                GeneralSubtree::DnsName(String::new()),
+                GeneralSubtree::IpAddress(CidrSubnet::from_addr_prefix(
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    0,
+                )),
+                GeneralSubtree::IpAddress(CidrSubnet::from_addr_prefix(
+                    IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                    0,
+                )),
+            ],
+            excluded_subtrees: Vec::new(),
+        });
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, "Pellicle Local MITM Root CA");
         dn.push(DnType::OrganizationName, "Pellicle Security");
@@ -55,7 +87,7 @@ impl CertificateAuthority {
 
         Ok(Self {
             ca_cert_pem,
-            ca_key_pem,
+            ca_key_pem: Zeroizing::new(ca_key_pem),
             issuer,
             ca_der,
             leaf_cache: Mutex::new(LruCache::new(
@@ -76,7 +108,7 @@ impl CertificateAuthority {
 
         Ok(Self {
             ca_cert_pem: cert_pem.to_string(),
-            ca_key_pem: key_pem.to_string(),
+            ca_key_pem: Zeroizing::new(key_pem.to_string()),
             issuer,
             ca_der,
             leaf_cache: Mutex::new(LruCache::new(
@@ -92,6 +124,13 @@ impl CertificateAuthority {
 
     pub fn key_pem(&self) -> &str {
         &self.ca_key_pem
+    }
+
+    /// SHA-256 fingerprint of the CA certificate DER, colon
+    /// separated hex, the form operators compare out of band before
+    /// trusting the CA anywhere.
+    pub fn fingerprint(&self) -> String {
+        fingerprint_der(self.ca_der.as_ref())
     }
 
     pub fn server_config_for_host(&self, host: &str) -> Result<Arc<rustls::ServerConfig>> {
@@ -128,6 +167,9 @@ impl CertificateAuthority {
             KeyUsagePurpose::KeyEncipherment,
         ];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let now = OffsetDateTime::now_utc();
+        params.not_before = now - TimeDuration::hours(1);
+        params.not_after = now + TimeDuration::days(90);
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, &normalized);
         params.distinguished_name = dn;
@@ -147,6 +189,33 @@ impl CertificateAuthority {
         let mut cache = self.leaf_cache.lock().unwrap();
         cache.put(normalized, arc_cfg.clone());
         Ok(arc_cfg)
+    }
+}
+
+/// SHA-256 fingerprint of certificate DER, colon separated hex.
+pub fn fingerprint_der(der: &[u8]) -> String {
+    let digest = Sha256::digest(der);
+    digest
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Fingerprint of the first certificate in a PEM bundle, for doctor
+/// and init output without loading the CA key.
+pub fn cert_fingerprint_pem(cert_pem: &str) -> Option<String> {
+    let mut reader = BufReader::new(cert_pem.as_bytes());
+    let der = rustls_pemfile::certs(&mut reader).next()?.ok()?;
+    Some(fingerprint_der(der.as_ref()))
+}
+
+impl std::fmt::Debug for CertificateAuthority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CertificateAuthority")
+            .field("fingerprint", &self.fingerprint())
+            .field("ca_key_pem", &"[REDACTED]")
+            .finish()
     }
 }
 
