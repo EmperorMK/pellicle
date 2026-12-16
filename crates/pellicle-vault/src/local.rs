@@ -363,8 +363,10 @@ impl LocalVault {
                 (state, sealed)
             }
         } else {
-            let mut empty = VaultState::default();
-            empty.generation = 1;
+            let empty = VaultState {
+                generation: 1,
+                ..Default::default()
+            };
             let sealed = persist_state(&path, &master_key, &empty)?;
             (empty, sealed)
         };
@@ -1405,7 +1407,7 @@ mod tests {
         let state_dir = dir.join("state");
         let vault_path = state_dir.join("vault.enc");
         let key = generate_master_key();
-        let key_hex = hex::encode(&*key);
+        let key_hex = hex::encode(*key);
 
         let vault = LocalVault::open_or_create(&vault_path, key.clone()).unwrap();
         let meta = vault

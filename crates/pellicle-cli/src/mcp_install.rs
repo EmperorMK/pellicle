@@ -19,8 +19,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 enum McpConfigFormat {
+    #[default]
     Json,
     Toml,
 }
@@ -68,12 +69,6 @@ struct PlanEntry {
     scrubbed_env: Vec<String>,
     warnings: Vec<String>,
     new_content: Option<String>,
-}
-
-impl Default for McpConfigFormat {
-    fn default() -> Self {
-        McpConfigFormat::Json
-    }
 }
 
 fn current_exe() -> String {

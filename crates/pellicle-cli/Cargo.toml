@@ -3,6 +3,10 @@ name = "pellicle-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Pellicle command line interface and vaultd binary"
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "pellicle"

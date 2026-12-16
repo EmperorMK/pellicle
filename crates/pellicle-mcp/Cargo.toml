@@ -3,6 +3,10 @@ name = "pellicle-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "MCP stdio and HTTP interceptor that swaps Pellicle placeholders for pinned servers"
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 pellicle-core = { path = "../pellicle-core" }

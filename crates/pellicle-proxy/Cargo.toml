@@ -3,6 +3,10 @@ name = "pellicle-proxy"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "MITM and transparent proxy that swaps Pellicle placeholders for pinned hosts"
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 pellicle-core = { path = "../pellicle-core" }

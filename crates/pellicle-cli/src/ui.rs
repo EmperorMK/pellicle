@@ -534,12 +534,31 @@ fn yaml_escape(s: &str) -> String {
 /// 4 = auth/crypto/lease error, 5 = network/vaultd error, 130 = Ctrl+C interrupted.
 #[derive(Debug)]
 pub struct CliError {
+    inner: Box<CliErrorInner>,
+}
+
+#[derive(Debug)]
+pub struct CliErrorInner {
     pub code: i32,
     pub message: String,
     pub location: Option<String>,
     pub hint: Option<String>,
     pub recovery: Option<String>,
     pub debug_cause: Option<String>,
+}
+
+impl std::ops::Deref for CliError {
+    type Target = CliErrorInner;
+
+    fn deref(&self) -> &CliErrorInner {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for CliError {
+    fn deref_mut(&mut self) -> &mut CliErrorInner {
+        &mut self.inner
+    }
 }
 
 impl fmt::Display for CliError {
@@ -553,56 +572,66 @@ impl std::error::Error for CliError {}
 impl CliError {
     pub fn runtime(msg: impl Into<String>) -> Self {
         Self {
-            code: 1,
-            message: msg.into(),
-            location: None,
-            hint: None,
-            recovery: None,
-            debug_cause: None,
+            inner: Box::new(CliErrorInner {
+                code: 1,
+                message: msg.into(),
+                location: None,
+                hint: None,
+                recovery: None,
+                debug_cause: None,
+            }),
         }
     }
 
     pub fn usage(msg: impl Into<String>) -> Self {
         Self {
-            code: 2,
-            message: msg.into(),
-            location: None,
-            hint: None,
-            recovery: None,
-            debug_cause: None,
+            inner: Box::new(CliErrorInner {
+                code: 2,
+                message: msg.into(),
+                location: None,
+                hint: None,
+                recovery: None,
+                debug_cause: None,
+            }),
         }
     }
 
     pub fn not_initialized(msg: impl Into<String>) -> Self {
         Self {
-            code: 3,
-            message: msg.into(),
-            location: None,
-            hint: None,
-            recovery: None,
-            debug_cause: None,
+            inner: Box::new(CliErrorInner {
+                code: 3,
+                message: msg.into(),
+                location: None,
+                hint: None,
+                recovery: None,
+                debug_cause: None,
+            }),
         }
     }
 
     pub fn auth(msg: impl Into<String>) -> Self {
         Self {
-            code: 4,
-            message: msg.into(),
-            location: None,
-            hint: None,
-            recovery: None,
-            debug_cause: None,
+            inner: Box::new(CliErrorInner {
+                code: 4,
+                message: msg.into(),
+                location: None,
+                hint: None,
+                recovery: None,
+                debug_cause: None,
+            }),
         }
     }
 
     pub fn network(msg: impl Into<String>) -> Self {
         Self {
-            code: 5,
-            message: msg.into(),
-            location: None,
-            hint: None,
-            recovery: None,
-            debug_cause: None,
+            inner: Box::new(CliErrorInner {
+                code: 5,
+                message: msg.into(),
+                location: None,
+                hint: None,
+                recovery: None,
+                debug_cause: None,
+            }),
         }
     }
 

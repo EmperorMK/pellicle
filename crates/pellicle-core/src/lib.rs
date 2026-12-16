@@ -314,10 +314,8 @@ pub fn parse_authority_host_port(authority: &str, default_port: u16) -> Option<(
         let rest = &trimmed[end + 1..];
         let port = if rest.is_empty() {
             default_port
-        } else if let Some(p) = rest.strip_prefix(':') {
-            parse_port(p)?
         } else {
-            return None;
+            parse_port(rest.strip_prefix(':')?)?
         };
         return Some((host, port));
     }
@@ -1084,10 +1082,11 @@ impl AuditEvent {
     pub fn cap_fields(&mut self) {
         cap_string(&mut self.destination, 512);
         cap_string(&mut self.detail, 1024);
-        for field in [&mut self.secret_id, &mut self.lease_id, &mut self.agent_id] {
-            if let Some(value) = field {
-                cap_string(value, 128);
-            }
+        for value in [&mut self.secret_id, &mut self.lease_id, &mut self.agent_id]
+            .into_iter()
+            .flatten()
+        {
+            cap_string(value, 128);
         }
     }
 
@@ -1813,7 +1812,7 @@ pub fn secret_scrub_variants(secret: &str) -> Vec<String> {
         json_escaped(secret, false, true),
     ];
     variants.retain(|v| !v.is_empty());
-    variants.sort_by(|a, b| b.len().cmp(&a.len()));
+    variants.sort_by_key(|a| std::cmp::Reverse(a.len()));
     variants.dedup();
     variants
 }
@@ -1971,7 +1970,7 @@ mod tests {
         let hits = find_placeholders_in_bytes(wire_in);
         assert_eq!(hits, vec!["pl_ph_openai_deadbeef"]);
 
-        let (swapped, count) = apply_swaps_to_bytes(wire_in, &[swap.clone()]);
+        let (swapped, count) = apply_swaps_to_bytes(wire_in, std::slice::from_ref(&swap));
         assert_eq!(count, 1);
         assert_eq!(
             swapped.as_slice(),
@@ -2070,7 +2069,8 @@ mod tests {
         assert!(variants.len() >= 10, "variants: {variants:?}");
         for variant in &variants {
             let echo = format!("{{\"echo\":\"{variant}\"}}");
-            let (scrubbed, hits) = scrub_secrets_in_bytes(echo.as_bytes(), &[swap.clone()]);
+            let (scrubbed, hits) =
+                scrub_secrets_in_bytes(echo.as_bytes(), std::slice::from_ref(&swap));
             assert_eq!(hits, 1, "variant {variant} not scrubbed");
             assert_eq!(
                 scrubbed.as_slice(),
@@ -2114,7 +2114,7 @@ mod tests {
         ];
         for (template, should_swap) in cases {
             let body = template.replace("PH", ph);
-            let (out, count) = apply_swaps_to_body(body.as_bytes(), &[swap.clone()]);
+            let (out, count) = apply_swaps_to_body(body.as_bytes(), std::slice::from_ref(&swap));
             if *should_swap {
                 assert_eq!(count, 1, "expected swap in {body}");
                 assert!(

@@ -3,6 +3,10 @@ name = "pellicle-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Core types, pinning, lease, and redaction logic for Pellicle credential swapping"
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 async-trait.workspace = true

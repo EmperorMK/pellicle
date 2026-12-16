@@ -327,3 +327,9 @@ that is a deliberate fail-closed tradeoff, not an oversight.
 - **Host header**: clients that send no `Host` header, duplicate
   `Host` headers, or a `CONNECT` without a matching `Host` are now
   rejected. Standard HTTP clients already send exactly one.
+
+## License and security
+
+Apache-2.0, see [LICENSE](LICENSE). To report a vulnerability,
+see [SECURITY.md](SECURITY.md). Changes are recorded in
+[CHANGELOG.md](CHANGELOG.md).

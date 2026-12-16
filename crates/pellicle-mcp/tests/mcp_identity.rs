@@ -148,10 +148,9 @@ async fn batch_and_notification_and_object_keys_are_covered() {
     let mut bad2 = call(Some(4), &ph2);
     bad2["params"]["name"] = json!("delete_repo");
     let _ = bad;
-    let outcome =
-        intercept_mcp_request(vault2.as_ref(), &cfg2, json!([call(Some(3), &ph2), bad2]))
-            .await
-            .unwrap();
+    let outcome = intercept_mcp_request(vault2.as_ref(), &cfg2, json!([call(Some(3), &ph2), bad2]))
+        .await
+        .unwrap();
     assert!(matches!(outcome, InterceptOutcome::Reject { .. }));
 }
 
@@ -180,24 +179,25 @@ async fn http_origin_and_header_placeholder() {
                 break;
             };
             tokio::spawn(async move {
-                let svc = hyper::service::service_fn(|req: Request<hyper::body::Incoming>| async move {
-                    let auth = req
-                        .headers()
-                        .get("authorization")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_string();
-                    let _ = req.into_body().collect().await;
-                    Ok::<_, hyper::Error>(
-                        http::Response::builder()
-                            .header("content-type", "application/json")
-                            .body(Full::new(Bytes::from(
-                                json!({"jsonrpc":"2.0","id":1,"result":{"auth":auth}})
-                                    .to_string(),
-                            )))
-                            .unwrap(),
-                    )
-                });
+                let svc =
+                    hyper::service::service_fn(|req: Request<hyper::body::Incoming>| async move {
+                        let auth = req
+                            .headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        let _ = req.into_body().collect().await;
+                        Ok::<_, hyper::Error>(
+                            http::Response::builder()
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(
+                                    json!({"jsonrpc":"2.0","id":1,"result":{"auth":auth}})
+                                        .to_string(),
+                                )))
+                                .unwrap(),
+                        )
+                    });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), svc)
                     .await;
@@ -229,11 +229,7 @@ async fn http_origin_and_header_placeholder() {
     });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    async fn send(
-        addr: std::net::SocketAddr,
-        ph: &str,
-        origin: Option<&str>,
-    ) -> (u16, Value) {
+    async fn send(addr: std::net::SocketAddr, ph: &str, origin: Option<&str>) -> (u16, Value) {
         let tcp = TcpStream::connect(addr).await.unwrap();
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
             .await

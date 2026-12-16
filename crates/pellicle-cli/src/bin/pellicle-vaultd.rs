@@ -2,8 +2,8 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use pellicle_core::{same_directory, write_private_file_exclusive, VaultBackend};
 use pellicle_vault::{
-    decode_master_key_hex, generate_master_key, start_vault_server,
-    validate_vault_server_config, LocalVault, VaultServerConfig,
+    decode_master_key_hex, generate_master_key, start_vault_server, validate_vault_server_config,
+    LocalVault, VaultServerConfig,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -20,10 +20,18 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:8900")]
     listen: String,
 
-    #[arg(long, env = "PELLICLE_VAULT_PATH", default_value = ".pellicle/vault.enc")]
+    #[arg(
+        long,
+        env = "PELLICLE_VAULT_PATH",
+        default_value = ".pellicle/vault.enc"
+    )]
     vault: PathBuf,
 
-    #[arg(long, env = "PELLICLE_KEY_FILE", default_value = ".pellicle/master.key")]
+    #[arg(
+        long,
+        env = "PELLICLE_KEY_FILE",
+        default_value = ".pellicle/master.key"
+    )]
     key_file: PathBuf,
 
     #[arg(long, env = "PELLICLE_MASTER_KEY")]
@@ -74,7 +82,7 @@ async fn main() -> Result<()> {
         decode_master_key_hex(&s)?
     } else if args.init_if_missing {
         let k = generate_master_key();
-        write_private_file_exclusive(&args.key_file, hex::encode(&*k).as_bytes())?;
+        write_private_file_exclusive(&args.key_file, hex::encode(*k).as_bytes())?;
         k
     } else {
         bail!(

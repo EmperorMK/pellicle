@@ -123,6 +123,7 @@ fn generate_localhost_cert() -> (String, String, String) {
     (ca_cert.pem(), leaf_cert.pem(), leaf_key.serialize_pem())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_via_mitm_proxy(
     proxy_addr: SocketAddr,
     ca_cert_pem: &str,

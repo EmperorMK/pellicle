@@ -537,6 +537,9 @@ enum Commands {
     },
 }
 
+// Parsed once at startup; boxing clap variant fields is not
+// practical, and the size does not matter here.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum SecretAction {
     /// Register a real secret and pin it to destination hosts / MCP servers
@@ -848,7 +851,7 @@ fn load_or_create_master_key(
     // O_EXCL create at 0600 inside a 0700 directory: never follow a
     // planted symlink and never leave a window where the key file is
     // readable by other local users.
-    match write_private_file_exclusive(key_file, hex::encode(&*key).as_bytes()) {
+    match write_private_file_exclusive(key_file, hex::encode(*key).as_bytes()) {
         Ok(()) => Ok(key),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             // Another process created it first; load theirs so both

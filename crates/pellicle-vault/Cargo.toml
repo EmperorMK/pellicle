@@ -3,6 +3,10 @@ name = "pellicle-vault"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Encrypted local vault and vaultd server for Pellicle"
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 pellicle-core = { path = "../pellicle-core" }

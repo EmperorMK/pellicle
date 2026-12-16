@@ -12,6 +12,9 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
+repository = "https://github.com/EmperorMK/pellicle"
+homepage = "https://github.com/EmperorMK/pellicle"
+rust-version = "1.100.1"
 
 [profile.release]
 strip = true
